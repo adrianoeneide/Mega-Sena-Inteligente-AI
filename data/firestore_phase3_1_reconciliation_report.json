@@ -1,0 +1,50 @@
+{
+  "reconciledAt": "2026-11-04T16:48:09.970Z",
+  "phase": "3.1.2",
+  "architectureFlow": "CAIXA → HISTÓRICO VALIDADO → ARTEFATO JSON VERSIONADO (OPÇÃO C) → API BACKEND → ANDROID/WEB",
+  "storageOptionSelected": "OPTION_C_VERSIONED_JSON_ARTIFACT_CONTROLLED_DEPLOY",
+  "targetProjectId": "affable-keep-6c70r",
+  "targetDatabaseId": "ai-studio-88679a32-a0e8-4a19-a67a-ca9b501b61ff",
+  "requiresFirebaseAdminCredentials": false,
+  "firestoreRole": "Preservado para Firebase Authentication e coleções privadas autenticadas do usuário (/users/{userId}/*). O histórico público de concursos é servido pelo Backend Oficial.",
+  "sourceFileAudit": {
+    "totalContests": 3080,
+    "firstContestNumber": 1,
+    "lastContestNumber": 3080,
+    "missingGapsCount": 0,
+    "duplicateCount": 0,
+    "sha256VerifiedCount": 3080
+  },
+  "contest1500Reconciliation": {
+    "contestNumber": 1500,
+    "drawDate": "2013-06-05",
+    "numbers": [
+      10,
+      18,
+      31,
+      43,
+      57,
+      59
+    ],
+    "drawOrder": [
+      57,
+      43,
+      18,
+      59,
+      10,
+      31
+    ],
+    "payloadHash": "e658beadcfc1d544fdd73860de2d88fbaf90e2de2e3227b7f4c96ab025ceef43",
+    "status": "RECONCILED_WITH_OFFICIAL_CAIXA_SOURCE"
+  },
+  "timezoneAudit": {
+    "containerClockTimezone": "UTC (GMT+0000)",
+    "collectionStartUtc": "2026-11-01T02:20:15.187Z",
+    "collectionEndUtc": "2026-11-01T02:24:17.643Z",
+    "incremental3080FetchedUtc": "2026-11-04T16:43:55.863Z",
+    "collectionStartLocalPdt": "2026-10-31T19:20:15.187-07:00",
+    "collectionEndLocalPdt": "2026-10-31T19:24:17.643-07:00"
+  },
+  "reconciliationStatus": "HEALTHY_COMPLETE",
+  "isHealthyAndComplete": true
+}

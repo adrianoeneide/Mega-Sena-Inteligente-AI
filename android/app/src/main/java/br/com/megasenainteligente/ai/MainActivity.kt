@@ -1,0 +1,35 @@
+package br.com.megasenainteligente.ai
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import br.com.megasenainteligente.ai.firebase.AndroidAuthManager
+import br.com.megasenainteligente.ai.firebase.FirebaseBootstrap
+import br.com.megasenainteligente.ai.presentation.MegaSenaComposeApp
+
+/**
+ * Single-Activity Architecture — MEGA SENA INTELIGENTE AI (Fase 2/10)
+ *
+ * Inicializa o Firebase App Check e delega a interface para o MegaSenaComposeApp (que gerencia o tema escuro/claro e o NavHost).
+ */
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        FirebaseBootstrap.initialize(
+            context = applicationContext,
+            isDebugBuild = BuildConfig.DEBUG
+        )
+
+        val authManager = AndroidAuthManager(
+            serverWebClientId = BuildConfig.GOOGLE_WEB_CLIENT_ID
+        )
+
+        setContent {
+            MegaSenaComposeApp(
+                authManager = authManager,
+                activityContext = this@MainActivity
+            )
+        }
+    }
+}

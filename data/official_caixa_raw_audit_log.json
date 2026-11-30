@@ -1,0 +1,67 @@
+[
+  {
+    "contestNumber": 3079,
+    "sourceUrl": "https://servicebus2.caixa.gov.br/portaldeloterias/api/megasena",
+    "fetchedAt": "2026-11-01T02:24:17.643Z",
+    "payloadHash": "8f077e86b549493992116d2cb9bf0d76e256654b8aa6a89998a4b626f20406a9",
+    "rawExcerpt": "{\r\n  \"acumulado\": true,\r\n  \"dataApuracao\": \"30/10/2026\",\r\n  \"dataProximoConcurso\": \"01/11/2026\",\r\n  \"dezenasSorteadasOrdemSorteio\": [\r\n    \"05\",\r\n    \"40\",\r\n    \"09\",\r\n    \"59\",\r\n    \"41\",\r\n    \"16\"\r\n  ],\r\n  \"exibirDetalhamentoPorCidade\": false,\r\n  \"id\": null,\r\n  \"indicadorConcursoEspecial\": 1,\r\n  \"listaDezenas\": [\r\n    \"05\",\r\n    \"09\",\r\n    \"16\",\r\n    \"40\",\r\n    \"41\",\r\n    \"59\"\r\n  ],\r\n  \"listaDezenasSegundoSorteio\": null,\r\n  \"listaMunicipioUFGanhadores\": [],\r\n  \"listaRateioPremio\": [\r\n    {\r\n      \"descricaoFaixa\": \"6 acertos\",\r\n      \"faixa\": 1,\r\n      \"numeroDeGanhadores\": 0,\r\n      \"valorP"
+  },
+  {
+    "contestNumber": 1500,
+    "eventType": "OFFICIAL_CAIXA_RECONCILIATION_VERIFIED",
+    "sourceUrl": "https://servicebus2.caixa.gov.br/portaldeloterias/api/megasena/1500",
+    "fetchedAt": "2026-11-04T16:43:55.863Z",
+    "previousReportDiscrepancyNote": "O relatório textual da Fase 3.1 citou erroneamente data 2013-06-08 e dezenas [12, 15, 23, 34, 39, 54] (hash 2279207519c53fcff460c633ab99b7c18ba36de79b2189f4e456fc26ddfd5687, pertencente a outro registro). A consulta oficial direta à CAIXA em /api/megasena/1500 confirmou dataApuracao 05/06/2013 (2013-06-05), dezenas [10, 18, 31, 43, 57, 59], drawOrder [57, 43, 18, 59, 10, 31] e hash SHA-256 e658beadcfc1d544fdd73860de2d88fbaf90e2de2e3227b7f4c96ab025ceef43, idêntico ao registro armazenado no índice 1499 do histórico.",
+    "previousReportWrongValue": {
+      "drawDate": "2013-06-08",
+      "numbers": [
+        12,
+        15,
+        23,
+        34,
+        39,
+        54
+      ],
+      "drawOrder": [
+        15,
+        23,
+        54,
+        12,
+        39,
+        34
+      ],
+      "hash": "2279207519c53fcff460c633ab99b7c18ba36de79b2189f4e456fc26ddfd5687"
+    },
+    "confirmedOfficialValue": {
+      "contestNumber": 1500,
+      "drawDate": "2013-06-05",
+      "numbers": [
+        10,
+        18,
+        31,
+        43,
+        57,
+        59
+      ],
+      "drawOrder": [
+        57,
+        43,
+        18,
+        59,
+        10,
+        31
+      ],
+      "payloadHash": "e658beadcfc1d544fdd73860de2d88fbaf90e2de2e3227b7f4c96ab025ceef43"
+    },
+    "payloadHash": "e658beadcfc1d544fdd73860de2d88fbaf90e2de2e3227b7f4c96ab025ceef43",
+    "rawExcerpt": "{\r\n  \"acumulado\": false,\r\n  \"dataApuracao\": \"05/06/2013\",\r\n  \"dataProximoConcurso\": \"08/06/2013\",\r\n  \"dezenasSorteadasOrdemSorteio\": [\r\n    \"57\",\r\n    \"43\",\r\n    \"18\",\r\n    \"59\",\r\n    \"10\",\r\n    \"31\"\r\n  ],\r\n  \"exibirDetalhamentoPorCidade\": false,\r\n  \"id\": null,\r\n  \"indicadorConcursoEspecial\": 1,\r\n  \"listaDezenas\": [\r\n    \"10\",\r\n    \"18\",\r\n    \"31\",\r\n    \"43\",\r\n    \"57\",\r\n    \"59\"\r\n  ],\r\n  \"listaDezenasSegundoSorteio\": null,\r\n  \"listaMunicipioUFGanhadores\": [\r\n    {\r\n      \"ganhadores\": 1,\r\n      \"municipio\": \"MIRANTE DO PARANAPANEMA\",\r\n      \"nomeFatansiaUL\": \"\",\r\n      \"posicao\": 1,\r\n      \"s"
+  },
+  {
+    "contestNumber": 3080,
+    "eventType": "INCREMENTAL_OFFICIAL_IMPORT_VALIDATED",
+    "sourceUrl": "https://servicebus2.caixa.gov.br/portaldeloterias/api/megasena/3080",
+    "fetchedAt": "2026-11-04T16:43:55.863Z",
+    "payloadHash": "044f862f383e3550ebbfc1df978960e51fb072d24fb9fd2d69bd477f3cd68aa3",
+    "rawExcerpt": "{\r\n  \"acumulado\": true,\r\n  \"dataApuracao\": \"01/11/2026\",\r\n  \"dataProximoConcurso\": \"04/11/2026\",\r\n  \"dezenasSorteadasOrdemSorteio\": [\r\n    \"29\",\r\n    \"28\",\r\n    \"13\",\r\n    \"17\",\r\n    \"58\",\r\n    \"39\"\r\n  ],\r\n  \"exibirDetalhamentoPorCidade\": false,\r\n  \"id\": null,\r\n  \"indicadorConcursoEspecial\": 1,\r\n  \"listaDezenas\": [\r\n    \"13\",\r\n    \"17\",\r\n    \"28\",\r\n    \"29\",\r\n    \"39\",\r\n    \"58\"\r\n  ],\r\n  \"listaDezenasSegundoSorteio\": null,\r\n  \"listaMunicipioUFGanhadores\": [],\r\n  \"listaRateioPremio\": [\r\n    {\r\n      \"descricaoFaixa\": \"6 acertos\",\r\n      \"faixa\": 1,\r\n      \"numeroDeGanhadores\": 0,\r\n      \"valorP"
+  }
+]

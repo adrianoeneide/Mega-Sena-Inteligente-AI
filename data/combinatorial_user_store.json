@@ -1,0 +1,20 @@
+{
+  "schemaVersion": "5.1.0",
+  "updatedAtUtc": "2026-11-30T02:02:56.596Z",
+  "storeIntegritySha256": "fad8855cce97763fab012854e8feb8ef11feb4791045b2d8aab91c9efc1f2be8",
+  "budgetConfigs": [
+    {
+      "userId": "f5j95OPgy7PxrwhX9YtFV7xQjk23",
+      "contestNumber": 3081,
+      "config": {
+        "budgetCents": 3000,
+        "unitBetPriceCents": 600,
+        "maxGames": 5,
+        "currency": "BRL",
+        "contestNumber": 3081,
+        "configurationVersion": "v5.0.0"
+      }
+    }
+  ],
+  "savedGames": []
+}

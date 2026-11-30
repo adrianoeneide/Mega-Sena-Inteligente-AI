@@ -1,0 +1,222 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Safety Net: Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Hardened Helpers
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // Validation Blueprint: UserConfig
+    function isValidUserConfig(data, userId) {
+      return data.keys().hasAll([
+        'userId',
+        'budgetPerContestCents',
+        'unitBetPriceCents',
+        'selectedStrategy',
+        'hotMin',
+        'hotMax',
+        'midMin',
+        'midMax',
+        'coldMin',
+        'coldMax',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'userId',
+        'budgetPerContestCents',
+        'unitBetPriceCents',
+        'selectedStrategy',
+        'hotMin',
+        'hotMax',
+        'midMin',
+        'midMax',
+        'coldMin',
+        'coldMax',
+        'updatedAt'
+      ]) &&
+      data.userId is string && data.userId.size() <= 128 && data.userId == userId &&
+      data.budgetPerContestCents is int && data.budgetPerContestCents >= 500 && data.budgetPerContestCents <= 100000000 &&
+      data.unitBetPriceCents is int && data.unitBetPriceCents >= 100 && data.unitBetPriceCents <= 100000 &&
+      data.selectedStrategy is string && data.selectedStrategy.size() <= 32 && data.selectedStrategy == 'MISTA' &&
+      data.hotMin is int && data.hotMin >= 0 && data.hotMin <= 6 &&
+      data.hotMax is int && data.hotMax >= data.hotMin && data.hotMax <= 6 &&
+      data.midMin is int && data.midMin >= 0 && data.midMin <= 6 &&
+      data.midMax is int && data.midMax >= data.midMin && data.midMax <= 6 &&
+      data.coldMin is int && data.coldMin >= 0 && data.coldMin <= 6 &&
+      data.coldMax is int && data.coldMax >= data.coldMin && data.coldMax <= 6 &&
+      data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    // Validation Blueprint: GeneratedGame
+    function isValidGeneratedGame(data, userId, gameId) {
+      return data.keys().hasAll([
+        'id',
+        'userId',
+        'contestTarget',
+        'numbers',
+        'strategy',
+        'generationParameters',
+        'generatedAt',
+        'budgetReferenceCents'
+      ]) &&
+      data.keys().hasOnly([
+        'id',
+        'userId',
+        'contestTarget',
+        'numbers',
+        'strategy',
+        'generationParameters',
+        'generatedAt',
+        'budgetReferenceCents'
+      ]) &&
+      data.id is string && data.id.size() <= 128 && data.id == gameId &&
+      data.userId is string && data.userId.size() <= 128 && data.userId == userId &&
+      data.contestTarget is int && data.contestTarget >= 1 &&
+      data.numbers is list && data.numbers.size() == 6 &&
+      data.numbers[0] is int && data.numbers[0] >= 1 && data.numbers[0] <= 60 &&
+      data.strategy is string && data.strategy.size() <= 32 && data.strategy == 'MISTA' &&
+      data.generationParameters is string && data.generationParameters.size() <= 512 &&
+      data.generatedAt is string && data.generatedAt.size() <= 64 &&
+      data.budgetReferenceCents is int && data.budgetReferenceCents >= 0 && data.budgetReferenceCents <= 100000000;
+    }
+
+    // Validation Blueprint: BettingSession
+    function isValidBettingSession(data, userId, sessionId) {
+      return data.keys().hasAll([
+        'id',
+        'userId',
+        'contestId',
+        'budgetLimitCents',
+        'unitPriceCents',
+        'games',
+        'totalCostCents',
+        'actualResult',
+        'prizeResultCents',
+        'status',
+        'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'id',
+        'userId',
+        'contestId',
+        'budgetLimitCents',
+        'unitPriceCents',
+        'games',
+        'totalCostCents',
+        'actualResult',
+        'prizeResultCents',
+        'status',
+        'createdAt'
+      ]) &&
+      data.id is string && data.id.size() <= 128 && data.id == sessionId &&
+      data.userId is string && data.userId.size() <= 128 && data.userId == userId &&
+      data.contestId is int && data.contestId >= 1 &&
+      data.budgetLimitCents is int && data.budgetLimitCents >= 100 && data.budgetLimitCents <= 100000000 &&
+      data.unitPriceCents is int && data.unitPriceCents >= 100 && data.unitPriceCents <= 100000 &&
+      data.games is list && data.games.size() <= 50 &&
+      (data.games.size() == 0 || (data.games[0] is string && data.games[0].size() <= 128)) &&
+      data.totalCostCents is int && data.totalCostCents >= 0 && data.totalCostCents <= data.budgetLimitCents &&
+      data.actualResult is list && (data.actualResult.size() == 0 || (data.actualResult.size() == 6 && data.actualResult[0] is int)) &&
+      data.prizeResultCents is int && data.prizeResultCents >= 0 &&
+      data.status is string && data.status.size() <= 24 && (data.status == 'OPEN' || data.status == 'SETTLED') &&
+      data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    // Public Official Contests (Read-Only Validated Contests, System-Only Writes)
+    match /contests/{contestId} {
+      allow get: if isValidId(contestId) && existing().validationStatus == 'VALIDATED';
+      allow list: if existing().validationStatus == 'VALIDATED';
+      allow create, update, delete: if false;
+    }
+
+    // Public Statistical Snapshots (Read-Only Deterministic Snapshots, System-Only Writes)
+    match /statistical_snapshots/{snapshotId} {
+      allow get: if isValidId(snapshotId) && existing().id == snapshotId;
+      allow list: if existing().contestCutoff >= 1;
+      allow create, update, delete: if false;
+    }
+
+    // Private User Configuration Isolated by UID
+    match /users/{userId}/config/{configId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(configId) && existing().userId == request.auth.uid;
+      allow list: if isOwner(userId) && existing().userId == request.auth.uid;
+      allow create: if isOwner(userId) && isValidId(userId) && isValidId(configId) && isValidUserConfig(incoming(), userId);
+      allow update: if isOwner(userId) && isValidId(userId) && isValidId(configId) && isValidUserConfig(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'budgetPerContestCents',
+          'unitBetPriceCents',
+          'selectedStrategy',
+          'hotMin',
+          'hotMax',
+          'midMin',
+          'midMax',
+          'coldMin',
+          'coldMax',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Private User Generated Games Isolated by UID
+    match /users/{userId}/generated_games/{gameId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(gameId) && existing().userId == request.auth.uid;
+      allow list: if isOwner(userId) && existing().userId == request.auth.uid;
+      allow create: if isOwner(userId) && isValidId(userId) && isValidId(gameId) && isValidGeneratedGame(incoming(), userId, gameId);
+      allow update: if false;
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(gameId) && existing().userId == request.auth.uid;
+    }
+
+    // Private User Betting Sessions Isolated by UID
+    match /users/{userId}/betting_sessions/{sessionId} {
+      allow get: if isOwner(userId) && isValidId(userId) && isValidId(sessionId) && existing().userId == request.auth.uid;
+      allow list: if isOwner(userId) && existing().userId == request.auth.uid;
+      allow create: if isOwner(userId) && isValidId(userId) && isValidId(sessionId) &&
+        isValidBettingSession(incoming(), userId, sessionId) &&
+        incoming().status == 'OPEN';
+      allow update: if isOwner(userId) && isValidId(userId) && isValidId(sessionId) &&
+        isValidBettingSession(incoming(), userId, sessionId) &&
+        existing().status != 'SETTLED' &&
+        incoming().id == existing().id &&
+        incoming().userId == existing().userId &&
+        incoming().contestId == existing().contestId &&
+        incoming().createdAt == existing().createdAt && (
+          // Action 1: Add/Update games within budget while OPEN
+          (existing().status == 'OPEN' && incoming().status == 'OPEN' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['games', 'totalCostCents', 'budgetLimitCents'])) ||
+          // Action 2: Settle session with official result
+          (existing().status == 'OPEN' && incoming().status == 'SETTLED' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['actualResult', 'prizeResultCents', 'status']))
+        );
+      allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sessionId) &&
+        existing().userId == request.auth.uid && existing().status == 'OPEN';
+    }
+  }
+}

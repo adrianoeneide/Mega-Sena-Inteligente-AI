@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="MEGA SENA INTELIGENTE AI">
+  <defs>
+    <linearGradient id="msiaBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#064E3B" />
+      <stop offset="100%" stop-color="#0B110E" />
+    </linearGradient>
+    <linearGradient id="msiaAccent" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#A3E635" />
+      <stop offset="100%" stop-color="#10B981" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#msiaBg)" />
+  <rect x="36" y="36" width="440" height="440" rx="84" fill="none" stroke="#10B981" stroke-opacity="0.35" stroke-width="6" />
+  <g fill="url(#msiaAccent)">
+    <circle cx="156" cy="186" r="42" />
+    <circle cx="256" cy="186" r="42" />
+    <circle cx="356" cy="186" r="42" />
+    <circle cx="156" cy="296" r="42" />
+    <circle cx="256" cy="296" r="42" />
+    <circle cx="356" cy="296" r="42" />
+  </g>
+  <g fill="#064E3B" font-family="system-ui, -apple-system, sans-serif" font-weight="800" font-size="30" text-anchor="middle" dominant-baseline="central">
+    <text x="156" y="187">06</text>
+    <text x="256" y="187">18</text>
+    <text x="356" y="187">27</text>
+    <text x="156" y="297">34</text>
+    <text x="256" y="297">49</text>
+    <text x="356" y="297">60</text>
+  </g>
+  <text x="256" y="408" fill="#ECFDF5" font-family="system-ui, -apple-system, sans-serif" font-weight="800" font-size="36" letter-spacing="4" text-anchor="middle">MSIA · AI</text>
+</svg>

@@ -1,0 +1,22 @@
+{
+  "batchId": "batch_phase3_1_2026-11-01T17-58-04-054Z",
+  "targetProjectId": "affable-keep-6c70r",
+  "targetDatabaseId": "ai-studio-88679a32-a0e8-4a19-a67a-ca9b501b61ff",
+  "lastCompletedContestNumber": 0,
+  "totalSourceContests": 3079,
+  "processedCount": 0,
+  "insertedCount": 0,
+  "skippedIdempotentCount": 0,
+  "flaggedNeedsReviewCount": 0,
+  "rejectedCount": 0,
+  "status": "BLOCKED_BY_IAM",
+  "iamDiagnostic": {
+    "method": "CLOUD_RUN_METADATA_ADC",
+    "identity": "ais-sandbox@ais-us-west2-24ed820a6a024b538.iam.gserviceaccount.com",
+    "identityProjectId": "ais-us-west2-24ed820a6a024b538",
+    "httpStatus": 403,
+    "requiredRole": "roles/datastore.user",
+    "requiredCommand": "gcloud projects add-iam-policy-binding affable-keep-6c70r --member=\"serviceAccount:ais-sandbox@ais-us-west2-24ed820a6a024b538.iam.gserviceaccount.com\" --role=\"roles/datastore.user\""
+  },
+  "updatedAt": "2026-11-01T17:58:04.055Z"
+}

@@ -1,0 +1,1506 @@
+import type { Express, NextFunction, Request, Response } from 'express';
+import express from 'express';
+import fs from 'node:fs';
+import https from 'node:https';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type {
+  HttpFetchResponse,
+  OfficialCaixaHttpClient,
+} from './src/data/importers/OfficialCaixaSyncEngine';
+import type { CustomCombinatorialTokenVerifier } from './src/application/combinatorial/CombinatorialAuthGuard';
+import type { AiProviderAdapterOptions } from './src/data/ai/AiProviderAdapter';
+import type { AiAuditStorePort } from './src/data/ai/FirestoreAiAuditRepository';
+import type { FirebaseIdTokenVerifier as FirebaseIdTokenVerifierType } from './src/security/FirebaseIdTokenVerifier';
+import type {
+  AiExplanationService as AiExplanationServiceType,
+  BacktestService as BacktestServiceType,
+  CombinatorialPersistenceRepository as CombinatorialPersistenceRepositoryType,
+  GameGenerationService as GameGenerationServiceType,
+  GetStatisticalAnalysis as GetStatisticalAnalysisType,
+  ManualDrawPersistenceRepository as ManualDrawPersistenceRepositoryType,
+  PersistentOfficialHistoryStore as PersistentOfficialHistoryStoreType,
+} from './src/data/importers/PersistentOfficialHistoryStore';
+import {
+  AiAuditRepository,
+  AiExplanationService,
+  AiProviderAdapter,
+  BacktestHistoryRepository,
+  BacktestService,
+  CombinatorialAuthGuard,
+  CombinatorialPersistenceRepository,
+  FirebaseIdTokenVerifier,
+  FirestoreAiAuditRepository,
+  GameGenerationService,
+  GetStatisticalAnalysis,
+  HistoricalStatisticsRepository,
+  ManualDrawPersistenceRepository,
+  PersistentOfficialHistoryStore,
+  ServerHmacKeyManager,
+  StatisticalSnapshotRepository,
+  redactSensitiveStrings,
+} from './src/data/importers/runtimeBridge.mjs';
+
+const ARTIFACT_VERSION = '8.0.0' as const;
+
+const PORT = Number(process.env.PORT) || 3000;
+const CAIXA_API_BASE = 'https://servicebus2.caixa.gov.br/portaldeloterias/api/megasena';
+const ISO_DATE_PARAM_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+const httpsAgent = new https.Agent({
+  keepAlive: true,
+  maxSockets: 16,
+});
+
+function fetchCaixaUrl(url: string, timeoutMs: number): Promise<HttpFetchResponse> {
+  return new Promise((resolve, reject) => {
+    const req = https.get(
+      url,
+      {
+        agent: httpsAgent,
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Linux; Android 14) MegaSenaInteligenteAI/3.1.2',
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        const retryAfterHeader = res.headers['retry-after']
+          ? String(res.headers['retry-after'])
+          : null;
+        let rawBody = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          rawBody += chunk;
+        });
+        res.on('end', () => {
+          resolve({
+            status,
+            rawBody,
+            retryAfterHeader,
+            sourceUrl: url,
+          });
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error(`Timeout after ${timeoutMs}ms for ${url}`));
+    });
+    req.on('error', (err) => reject(err));
+  });
+}
+
+export const liveCaixaHttpClient: OfficialCaixaHttpClient = {
+  fetchLatestOfficialContest(timeoutMs: number): Promise<HttpFetchResponse> {
+    return fetchCaixaUrl(CAIXA_API_BASE, timeoutMs);
+  },
+  fetchOfficialContestByNumber(contestNumber: number, timeoutMs: number): Promise<HttpFetchResponse> {
+    return fetchCaixaUrl(`${CAIXA_API_BASE}/${contestNumber}`, timeoutMs);
+  },
+};
+
+export interface SyncEndpointSecurityOptions {
+  readonly maxSyncRequestsPerWindow?: number;
+  readonly rateLimitWindowMs?: number;
+  readonly adminTokenVerifier?: (
+    bearerToken: string
+  ) => Promise<{ readonly authorized: boolean; readonly operatorEmail?: string }>;
+  readonly combinatorialTokenVerifier?: CustomCombinatorialTokenVerifier;
+  readonly firebaseIdTokenVerifier?: Pick<FirebaseIdTokenVerifierType, 'verifyIdToken'>;
+  readonly combinatorialStorageFilePath?: string | null;
+  readonly manualDrawsStorageFilePath?: string | null;
+  readonly aiStorageFilePath?: string | null;
+  readonly backtestStorageFilePath?: string | null;
+  readonly aiAuditRepository?: AiAuditStorePort;
+  readonly aiProviderOptions?: AiProviderAdapterOptions;
+}
+
+function parsePositiveIntQueryParam(
+  rawVal: unknown,
+  paramName: string
+): { readonly ok: boolean; readonly value: number | null; readonly error?: string } {
+  if (rawVal === undefined || rawVal === null || rawVal === '') {
+    return { ok: true, value: null };
+  }
+  if (typeof rawVal !== 'string' || !/^\d+$/.test(rawVal.trim())) {
+    return {
+      ok: false,
+      value: null,
+      error: `Parâmetro '${paramName}' inválido: deve ser um número inteiro positivo.`,
+    };
+  }
+  const parsed = Number.parseInt(rawVal.trim(), 10);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    return {
+      ok: false,
+      value: null,
+      error: `Parâmetro '${paramName}' inválido: deve ser maior ou igual a 1.`,
+    };
+  }
+  return { ok: true, value: parsed };
+}
+
+/**
+ * Cria a instância Express da API Oficial de Loterias (Fase 3.1.2, Fase 4, Fase 5 e Fase 5.1) com blindagem de segurança,
+ * validação estrita de parâmetros, proteção do endpoint POST /api/lottery/sync e autenticação criptográfica por token em /api/combinatorial/*.
+ */
+export function createLotteryExpressApp(
+  customStore?: PersistentOfficialHistoryStoreType,
+  customCaixaClient: OfficialCaixaHttpClient = liveCaixaHttpClient,
+  syncSecurityOptions: SyncEndpointSecurityOptions = {}
+): {
+  readonly app: Express;
+  readonly historyStore: PersistentOfficialHistoryStoreType;
+  readonly statisticalService: GetStatisticalAnalysisType;
+  readonly combinatorialService: GameGenerationServiceType;
+  readonly combinatorialRepo: CombinatorialPersistenceRepositoryType;
+  readonly manualDrawRepo: ManualDrawPersistenceRepositoryType;
+  readonly aiService: AiExplanationServiceType;
+  readonly backtestService: BacktestServiceType;
+} {
+  // SEC-02 (Fail-Closed): Bloqueia inicialização do backend se COMBINATORIAL_AUTH_HMAC_SECRET estiver ausente, vazio ou fraco.
+  CombinatorialAuthGuard.assertHmacConfigured();
+
+  const firebaseIdTokenVerifier: Pick<FirebaseIdTokenVerifierType, 'verifyIdToken'> =
+    syncSecurityOptions.firebaseIdTokenVerifier ?? new FirebaseIdTokenVerifier();
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '256kb' }));
+
+  // Cabeçalhos de Segurança HTTP (Fase 8 — Hardening Pré-Produção)
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const reqPath = (req.path || req.originalUrl || '').toLowerCase();
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=(), payment=(), usb=()'
+    );
+
+    const isApiPath = reqPath.startsWith('/api/');
+    const enforceStrictFrameDeny =
+      isApiPath || process.env.NODE_ENV === 'production' || process.env.VITEST === 'true';
+    if (enforceStrictFrameDeny) {
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
+
+    const isNoStoreApiRoute =
+      reqPath.startsWith('/api/combinatorial/') ||
+      reqPath === '/api/combinatorial' ||
+      reqPath.startsWith('/api/ai/') ||
+      reqPath === '/api/ai' ||
+      reqPath.startsWith('/api/backtesting/') ||
+      reqPath === '/api/backtesting' ||
+      reqPath === '/api/health/readiness';
+
+    if (isNoStoreApiRoute) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+    }
+
+    next();
+  });
+
+  const historyStore = customStore ?? new PersistentOfficialHistoryStore();
+  const statisticalHistoryRepo = new HistoricalStatisticsRepository(historyStore);
+  const statisticalSnapshotRepo = new StatisticalSnapshotRepository();
+  const statisticalService: GetStatisticalAnalysisType = new GetStatisticalAnalysis(
+    statisticalHistoryRepo,
+    statisticalSnapshotRepo
+  );
+  const combinatorialRepo = new CombinatorialPersistenceRepository({
+    targetContestNumber: 3081,
+    storageFilePath: syncSecurityOptions.combinatorialStorageFilePath,
+  });
+  const manualDrawRepo = new ManualDrawPersistenceRepository({
+    storageFilePath: syncSecurityOptions.manualDrawsStorageFilePath,
+  });
+  const combinatorialService: GameGenerationServiceType = new GameGenerationService(
+    statisticalService,
+    combinatorialRepo,
+    () => historyStore.getRepository().getValidatedContestsSortedAsc(),
+    manualDrawRepo
+  );
+  const aiProviderAdapter = new AiProviderAdapter(syncSecurityOptions.aiProviderOptions);
+  const useFirestoreAiPersistence =
+    syncSecurityOptions.aiAuditRepository !== undefined ||
+    process.env.ENABLE_FIRESTORE_AI_PERSISTENCE === 'true' ||
+    (Boolean(process.env.FIRESTORE_EMULATOR_HOST) &&
+      syncSecurityOptions.aiStorageFilePath === undefined);
+  const aiAuditRepository: AiAuditStorePort =
+    syncSecurityOptions.aiAuditRepository ??
+    (useFirestoreAiPersistence
+      ? new FirestoreAiAuditRepository()
+      : new AiAuditRepository({
+          storageFilePath: syncSecurityOptions.aiStorageFilePath,
+        }));
+  const aiService: AiExplanationServiceType = new AiExplanationService({
+    statisticalService,
+    combinatorialService,
+    providerAdapter: aiProviderAdapter,
+    auditRepository: aiAuditRepository,
+    lookupValidatedContestByNumber: (contestNum: number) =>
+      historyStore.getRepository().getValidatedContestByNumber(contestNum),
+  });
+  const backtestHistoryRepo = new BacktestHistoryRepository({
+    storageFilePath: syncSecurityOptions.backtestStorageFilePath,
+  });
+  const backtestService: BacktestServiceType = new BacktestService(
+    historyStore,
+    backtestHistoryRepo
+  );
+  const maxSyncPerWindow = syncSecurityOptions.maxSyncRequestsPerWindow ?? 5;
+  const rateLimitWindowMs = syncSecurityOptions.rateLimitWindowMs ?? 60_000;
+  const syncRequestTimestamps: number[] = [];
+
+  // Middleware de Segurança (Seção 7, Seção 8, Seção 13 da Fase 5 e Seção 9 da Fase 6):
+  // Bloqueia tentativas de path traversal, leitura de arquivos internos (/data/*, checkpoints, backups),
+  // variáveis de ambiente (.env) ou configurações administrativas.
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const rawUrl = req.originalUrl || req.url || '';
+    let decodedUrl = rawUrl;
+    try {
+      decodedUrl = decodeURIComponent(rawUrl);
+    } catch {
+      res.status(400).json({ error: 'URL malformada rejeitada.' });
+      return;
+    }
+
+    const lower = decodedUrl.toLowerCase();
+    const isViteDevRuntime =
+      process.env.NODE_ENV !== 'production' && process.env.VITEST !== 'true';
+    const hasPathTraversal =
+      lower.includes('..') || lower.includes('%2e') || lower.includes('\\');
+
+    const isViteSourceModule =
+      !hasPathTraversal &&
+      (lower.startsWith('/src/') ||
+        lower.startsWith('/@fs/') ||
+        (isViteDevRuntime &&
+          (lower.startsWith('/@vite/') ||
+            lower.startsWith('/@id/') ||
+            lower.startsWith('/@react-refresh') ||
+            lower.startsWith('/node_modules/.vite/') ||
+            lower.startsWith('/node_modules/vite/dist/client/'))));
+
+    // Em modo dev Vite, o import ES `firebase-applet-config.json?import` é transformado em JS pelo middleware Vite.
+    // Acesso direto a `/firebase-applet-config.json` (sem ?import) ou em produção/testes permanece bloqueado (HTTP 403).
+    const isViteDevFirebaseModuleImport =
+      !hasPathTraversal &&
+      isViteDevRuntime &&
+      (lower === '/firebase-applet-config.json?import' ||
+        lower.startsWith('/firebase-applet-config.json?import&'));
+
+    const blockedPatterns = [
+      '..',
+      '%2e',
+      '\\',
+      '/.env',
+      'checkpoint',
+      'backup.json',
+      'raw_audit_log',
+      'service_account',
+      'credentials',
+      'firestore.rules',
+      'firebase-applet-config',
+      'firebase-blueprint',
+    ];
+
+    const isBlockedDataOrScriptPath =
+      !isViteSourceModule &&
+      (lower.includes('/data/') ||
+        lower.startsWith('/data') ||
+        lower.includes('/scripts/') ||
+        lower.startsWith('/scripts'));
+
+    const isApiRoute =
+      lower.startsWith('/api/lottery/') ||
+      lower.startsWith('/api/statistics/') ||
+      lower.startsWith('/api/combinatorial/') ||
+      lower.startsWith('/api/ai/') ||
+      lower.startsWith('/api/backtesting/') ||
+      lower.startsWith('/api/health/');
+    if (
+      !isViteDevFirebaseModuleImport &&
+      (isBlockedDataOrScriptPath ||
+        blockedPatterns.some((pattern) => lower.includes(pattern)) ||
+        (!isApiRoute &&
+          !isViteSourceModule &&
+          (lower.endsWith('.json') || lower.endsWith('.mjs') || lower.endsWith('.env'))))
+    ) {
+      res.status(403).json({
+        error:
+          'Acesso negado: arquivos internos, checkpoints, logs de auditoria e configurações não são expostos publicamente.',
+      });
+      return;
+    }
+
+    next();
+  });
+
+  // 0. GET "/api/health/readiness" (Fase 8 — Diagnóstico Pré-Produção sanitizado, sem segredos nem caminhos internos)
+  app.get('/api/health/readiness', (_req: Request, res: Response) => {
+    try {
+      const historySummary = historyStore.getSummaryResponse();
+      const hmacHealth = ServerHmacKeyManager.getHealthStatus();
+      const aiHealth = aiService.getHealth();
+
+      const officialCacheHealthy =
+        historySummary.validatedContestsCount >= 3080 &&
+        historySummary.localIntegrityStatus === 'HEALTHY_COMPLETE';
+      const hkdfHealthy =
+        hmacHealth.configured && hmacHealth.hkdfDomainSeparationEnabled;
+      const aiHealthy = aiHealth.status === 'OPERATIONAL';
+
+      const allReady = officialCacheHealthy && hkdfHealthy && aiHealthy;
+      res.status(allReady ? 200 : 503).json({
+        status: allReady ? 'READY' : 'DEGRADED',
+        artifactVersion: ARTIFACT_VERSION,
+        checkedAtUtc: new Date().toISOString(),
+        subsystems: {
+          officialHistoryCache: {
+            status: officialCacheHealthy ? 'HEALTHY' : 'DEGRADED',
+            validatedContestsCount: historySummary.validatedContestsCount,
+            expectedMinContests: 3080,
+            firstContestNumber: historySummary.firstContestNumber,
+            lastContestNumber: historySummary.lastContestNumber,
+            localIntegrityStatus: historySummary.localIntegrityStatus,
+          },
+          hkdfKeyManager: {
+            status: hkdfHealthy ? 'HEALTHY' : 'UNAVAILABLE',
+            configured: hmacHealth.configured,
+            hkdfDomainSeparationEnabled: hmacHealth.hkdfDomainSeparationEnabled,
+            isolatedDomainsCount: 5,
+            previousKeysCount: hmacHealth.previousKeysCount,
+          },
+          aiEngine: {
+            status: aiHealth.status,
+            aiEngineVersion: aiHealth.aiEngineVersion,
+            providerStatus: aiHealth.providerStatus,
+            persistenceBackend: aiHealth.persistenceBackend,
+          },
+          backtestingEngine: {
+            status: 'OPERATIONAL',
+            engineVersion: '7.0.0',
+            zeroDataLeakageEnforced: true,
+          },
+        },
+      });
+    } catch {
+      res.status(503).json({
+        status: 'DEGRADED',
+        artifactVersion: ARTIFACT_VERSION,
+        checkedAtUtc: new Date().toISOString(),
+        error: 'READINESS_CHECK_UNAVAILABLE',
+      });
+    }
+  });
+
+  // 1. GET "/api/lottery/summary" (Seção 8 da Fase 3.1.2)
+  app.get('/api/lottery/summary', (_req: Request, res: Response) => {
+    const summaryPayload = historyStore.getSummaryResponse();
+    res.json(summaryPayload);
+  });
+
+  // 2. GET "/api/lottery/contests" (Seção 8 da Fase 3.1.2)
+  app.get('/api/lottery/contests', (req: Request, res: Response) => {
+    const rawDirection = req.query.direction;
+    if (
+      rawDirection !== undefined &&
+      rawDirection !== 'asc' &&
+      rawDirection !== 'desc'
+    ) {
+      res.status(400).json({
+        error: "Parâmetro 'direction' inválido. Valores aceitos: 'asc' ou 'desc'.",
+      });
+      return;
+    }
+    const direction = rawDirection === 'asc' ? 'asc' : 'desc';
+
+    const pageCheck = parsePositiveIntQueryParam(req.query.page, 'page');
+    if (!pageCheck.ok) {
+      res.status(400).json({ error: pageCheck.error });
+      return;
+    }
+
+    const pageSizeCheck = parsePositiveIntQueryParam(req.query.pageSize, 'pageSize');
+    if (!pageSizeCheck.ok) {
+      res.status(400).json({ error: pageSizeCheck.error });
+      return;
+    }
+
+    const afterCursorCheck = parsePositiveIntQueryParam(
+      req.query.afterContestNumber,
+      'afterContestNumber'
+    );
+    if (!afterCursorCheck.ok) {
+      res.status(400).json({ error: afterCursorCheck.error });
+      return;
+    }
+
+    const searchCheck = parsePositiveIntQueryParam(
+      req.query.searchContestNumber,
+      'searchContestNumber'
+    );
+    if (!searchCheck.ok) {
+      res.status(400).json({ error: searchCheck.error });
+      return;
+    }
+
+    const minCheck = parsePositiveIntQueryParam(req.query.minContestNumber, 'minContestNumber');
+    if (!minCheck.ok) {
+      res.status(400).json({ error: minCheck.error });
+      return;
+    }
+
+    const maxCheck = parsePositiveIntQueryParam(req.query.maxContestNumber, 'maxContestNumber');
+    if (!maxCheck.ok) {
+      res.status(400).json({ error: maxCheck.error });
+      return;
+    }
+
+    const startDateIso =
+      typeof req.query.startDateIso === 'string' && req.query.startDateIso.trim() !== ''
+        ? req.query.startDateIso.trim()
+        : null;
+    if (startDateIso && !ISO_DATE_PARAM_REGEX.test(startDateIso)) {
+      res.status(400).json({
+        error: "Parâmetro 'startDateIso' inválido. Formato exigido: YYYY-MM-DD.",
+      });
+      return;
+    }
+
+    const endDateIso =
+      typeof req.query.endDateIso === 'string' && req.query.endDateIso.trim() !== ''
+        ? req.query.endDateIso.trim()
+        : null;
+    if (endDateIso && !ISO_DATE_PARAM_REGEX.test(endDateIso)) {
+      res.status(400).json({
+        error: "Parâmetro 'endDateIso' inválido. Formato exigido: YYYY-MM-DD.",
+      });
+      return;
+    }
+
+    const requestedPageSize =
+      pageSizeCheck.value ?? PersistentOfficialHistoryStore.DEFAULT_PAGE_SIZE;
+    const boundedPageSize = Math.min(
+      PersistentOfficialHistoryStore.MAX_PAGE_SIZE,
+      Math.max(1, requestedPageSize)
+    );
+
+    const result = historyStore.queryValidatedContestsPaginated({
+      direction,
+      page: pageCheck.value ?? 1,
+      pageSize: boundedPageSize,
+      afterContestNumber: afterCursorCheck.value,
+      searchContestNumber: searchCheck.value,
+      minContestNumber: minCheck.value,
+      maxContestNumber: maxCheck.value,
+      startDateIso,
+      endDateIso,
+    });
+
+    res.json({
+      ...result,
+      maxAllowedPageSize: PersistentOfficialHistoryStore.MAX_PAGE_SIZE,
+    });
+  });
+
+  // 3. GET "/api/lottery/contests/:contestNumber"
+  app.get('/api/lottery/contests/:contestNumber', (req: Request, res: Response) => {
+    const check = parsePositiveIntQueryParam(req.params.contestNumber, 'contestNumber');
+    if (!check.ok || check.value === null) {
+      res.status(400).json({ error: 'Número do concurso inválido.' });
+      return;
+    }
+    const contest = historyStore.getRepository().getValidatedContestByNumber(check.value);
+    if (!contest) {
+      res.status(404).json({ error: `Concurso VALIDATED #${check.value} não encontrado.` });
+      return;
+    }
+    res.json({ contest });
+  });
+
+  // 4. GET "/api/lottery/reconciliation" (Seção 8 da Fase 3.1.2)
+  app.get('/api/lottery/reconciliation', (_req: Request, res: Response) => {
+    const reconciliation = historyStore.getReconciliationResponse();
+    res.json(reconciliation);
+  });
+
+  // 5. POST "/api/lottery/sync" — Protegido conforme Seção 3 (Opção C) e Seção 7 da Fase 3.1.2:
+  app.post('/api/lottery/sync', async (req: Request, res: Response) => {
+    const hasBodyKeys =
+      req.body && typeof req.body === 'object' && Object.keys(req.body as object).length > 0;
+    const hasQueryKeys = req.query && Object.keys(req.query).length > 0;
+    if (hasBodyKeys || hasQueryKeys) {
+      historyStore.recordSyncSecurityAudit(
+        'BLOCKED_ARBITRARY_CLIENT_PAYLOAD',
+        'Tentativa bloqueada de enviar parâmetros, caminhos de arquivo ou conteúdo de histórico pelo cliente no endpoint /api/lottery/sync.'
+      );
+      res.status(400).json({
+        error:
+          'Parâmetros ou payload não permitidos: o endpoint de sincronização não aceita caminhos de arquivo nem conteúdo enviado pelo cliente.',
+      });
+      return;
+    }
+
+    const nowMs = Date.now();
+    while (syncRequestTimestamps.length > 0 && nowMs - syncRequestTimestamps[0] > rateLimitWindowMs) {
+      syncRequestTimestamps.shift();
+    }
+    if (syncRequestTimestamps.length >= maxSyncPerWindow) {
+      historyStore.recordSyncSecurityAudit(
+        'BLOCKED_RATE_LIMIT',
+        `Limite de requisições de sincronização excedido (${maxSyncPerWindow} por ${rateLimitWindowMs}ms).`
+      );
+      res.setHeader('Retry-After', String(Math.ceil(rateLimitWindowMs / 1000)));
+      res.status(429).json({
+        error:
+          'Limite de tentativas atingido para o endpoint de sincronização. Aguarde antes de tentar novamente.',
+      });
+      return;
+    }
+    syncRequestTimestamps.push(nowMs);
+
+    if (historyStore.isSyncCurrentlyRunning()) {
+      historyStore.recordSyncSecurityAudit(
+        'BLOCKED_CONCURRENT_EXECUTION',
+        'Tentativa de execução concorrente bloqueada enquanto outra sincronização está em andamento.'
+      );
+      res.status(409).json({
+        error: 'Sincronização já está em andamento. Execuções concorrentes não são permitidas.',
+      });
+      return;
+    }
+
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ') || authHeader.slice(7).trim().length === 0) {
+      historyStore.recordSyncSecurityAudit(
+        'BLOCKED_ANONYMOUS',
+        'Tentativa de sincronização por visitante anônimo sem token de autenticação.'
+      );
+      res.status(401).json({
+        error:
+          'Não autorizado: visitantes anônimos não podem executar sincronização administrativa do histórico.',
+      });
+      return;
+    }
+
+    if (!syncSecurityOptions.adminTokenVerifier) {
+      historyStore.recordSyncSecurityAudit(
+        'BLOCKED_PUBLIC_SYNC_DISABLED_OPTION_C',
+        'Sincronização pública bloqueada: no modelo Opção C (Artefato JSON versionado), atualizações definitivas ocorrem exclusivamente por processo interno controlado de build/deploy.'
+      );
+      res.status(403).json({
+        error:
+          'Sincronização pública desativada (Opção C — Artefato JSON versionado): a atualização definitiva do histórico é realizada exclusivamente por processo interno controlado de build/deploy.',
+      });
+      return;
+    }
+
+    const token = authHeader.slice(7).trim();
+    let verification: { readonly authorized: boolean; readonly operatorEmail?: string };
+    try {
+      verification = await syncSecurityOptions.adminTokenVerifier(token);
+    } catch {
+      verification = { authorized: false };
+    }
+
+    if (!verification.authorized) {
+      historyStore.recordSyncSecurityAudit(
+        'BLOCKED_INVALID_CREDENTIALS',
+        'Token de autenticação inválido ou usuário sem privilégio administrativo.'
+      );
+      res.status(403).json({
+        error: 'Acesso negado: credenciais sem permissão administrativa para sincronizar o histórico.',
+      });
+      return;
+    }
+
+    try {
+      const outcome = await historyStore.runSafeIncrementalUpdate(customCaixaClient, {
+        maxRetries: 3,
+        timeoutMs: 10000,
+        operatorId: verification.operatorEmail ?? 'VERIFIED_ADMIN',
+      });
+      const summaryData = historyStore.getSummaryResponse();
+      res.json({
+        outcome,
+        summary: summaryData.summary,
+        latestContest: summaryData.latestContest,
+        integrityStatus: summaryData.integrityStatus,
+        localIntegrityStatus: summaryData.localIntegrityStatus,
+        caixaUpdateStatus: summaryData.caixaUpdateStatus,
+        lastSourceVerificationAt: summaryData.lastSourceVerificationAt,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro interno durante a sincronização.';
+      if (msg.includes('CONCURRENT_SYNC_IN_PROGRESS')) {
+        res.status(409).json({
+          error: 'Sincronização já está em andamento. Execuções concorrentes não são permitidas.',
+        });
+        return;
+      }
+      res.status(500).json({
+        error: redactSensitiveStrings(msg),
+      });
+    }
+  });
+
+  // ============================================================================
+  // FASE 4: ENDPOINTS DA API DO MOTOR ESTATÍSTICO (Seção 13)
+  // ============================================================================
+  const handleStatisticalRequest = (
+    req: Request,
+    res: Response,
+    handler: (query: Record<string, unknown>) => unknown
+  ) => {
+    const hasBodyKeys =
+      req.body && typeof req.body === 'object' && Object.keys(req.body as object).length > 0;
+    if (hasBodyKeys) {
+      res.status(400).json({
+        error:
+          'Payload não permitido: a API estatística não aceita envio de resultados históricos pelo cliente.',
+      });
+      return;
+    }
+
+    try {
+      const queryRecord = (req.query ?? {}) as Record<string, unknown>;
+      const result = handler(queryRecord);
+      res.json(result);
+    } catch (err: unknown) {
+      if (err && typeof err === 'object' && 'issues' in err) {
+        const issues = (err as { issues: ReadonlyArray<{ path?: unknown[]; message?: string }> })
+          .issues;
+        const details = issues
+          .map((i) => `${(i.path ?? []).join('.') || 'query'}: ${i.message ?? 'inválido'}`)
+          .join('; ');
+        res.status(400).json({
+          error: `Parâmetros inválidos na consulta estatística: ${details}`,
+        });
+        return;
+      }
+
+      const msg = err instanceof Error ? err.message : 'Erro ao processar análise estatística.';
+      if (msg.startsWith('SECURITY_REJECTED_CLIENT_HISTORY:')) {
+        res.status(400).json({
+          error: msg.replace('SECURITY_REJECTED_CLIENT_HISTORY: ', ''),
+        });
+        return;
+      }
+
+      res.status(400).json({
+        error: redactSensitiveStrings(msg),
+      });
+    }
+  };
+
+  app.get('/api/statistics/summary', (req: Request, res: Response) => {
+    handleStatisticalRequest(req, res, (q) => statisticalService.getSummary(q));
+  });
+
+  app.get('/api/statistics/frequencies', (req: Request, res: Response) => {
+    handleStatisticalRequest(req, res, (q) => statisticalService.getFrequencies(q));
+  });
+
+  app.get('/api/statistics/delays', (req: Request, res: Response) => {
+    handleStatisticalRequest(req, res, (q) => statisticalService.getDelays(q));
+  });
+
+  app.get('/api/statistics/distributions', (req: Request, res: Response) => {
+    handleStatisticalRequest(req, res, (q) => statisticalService.getDistributions(q));
+  });
+
+  app.get('/api/statistics/sums', (req: Request, res: Response) => {
+    handleStatisticalRequest(req, res, (q) => statisticalService.getSums(q));
+  });
+
+  app.get('/api/statistics/sequences', (req: Request, res: Response) => {
+    handleStatisticalRequest(req, res, (q) => statisticalService.getSequences(q));
+  });
+
+  app.get('/api/statistics/co-occurrences', (req: Request, res: Response) => {
+    handleStatisticalRequest(req, res, (q) => statisticalService.getCoOccurrences(q));
+  });
+
+  app.get('/api/statistics/classification', (req: Request, res: Response) => {
+    handleStatisticalRequest(req, res, (q) => statisticalService.getClassification(q));
+  });
+
+  app.use('/api/statistics', (_req: Request, res: Response) => {
+    res.status(400).json({
+      error:
+        'Rota ou método estatístico não permitido. Utilize exclusivamente GET nos endpoints documentados /api/statistics/*.',
+    });
+  });
+
+  // ============================================================================
+  // FASE 5 / 5.1: ENDPOINTS DA API DO MOTOR COMBINATÓRIO E GERAÇÃO DE JOGOS (Seção 13 & Fase 5.1 Seção 2)
+  // - Autenticação real validada no servidor via Bearer token criptográfico (CombinatorialAuthGuard)
+  // - Identificador de usuário obtido EXCLUSIVAMENTE do token validado no servidor
+  // - Rejeição explícita de falsificação via cabeçalho x-user-id (HTTP 403 SECURITY_USER_ID_SPOOFING_DETECTED)
+  // - Validação estrita com Zod e verificação de propriedade em todas as operações
+  // ============================================================================
+  const resolveVerifiedCombinatorialUserId = async (req: Request): Promise<string> => {
+    const identity = await CombinatorialAuthGuard.authenticateRequest(
+      req.headers as Record<string, string | string[] | undefined>,
+      {
+        customVerifier: syncSecurityOptions.combinatorialTokenVerifier,
+        firebaseIdTokenVerifier,
+      }
+    );
+    return identity.userId;
+  };
+
+  const handleCombinatorialError = (res: Response, err: unknown) => {
+    if (err && typeof err === 'object' && 'issues' in err) {
+      const issues = (err as { issues: ReadonlyArray<{ path?: unknown[]; message?: string }> })
+        .issues;
+      const details = issues
+        .map((i) => `${(i.path ?? []).join('.') || 'payload'}: ${i.message ?? 'inválido'}`)
+        .join('; ');
+      res.status(400).json({
+        error: `Parâmetros inválidos no motor combinatório: ${details}`,
+      });
+      return;
+    }
+
+    const msg = err instanceof Error ? err.message : 'Erro ao processar operação combinatória.';
+    if (
+      msg.startsWith('AUTH_UNAUTHENTICATED:') ||
+      msg.startsWith('AUTH_INVALID_TOKEN:') ||
+      msg.startsWith('AUTH_TOKEN_REVOKED:') ||
+      msg.startsWith('AUTH_FIREBASE_CERTIFICATE_INVALID:') ||
+      msg.startsWith('AUTH_FIREBASE_CERTIFICATE_EXPIRED:')
+    ) {
+      res.status(401).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (
+      msg.startsWith('AUTH_ARBITRARY_USER_ID_REJECTED:') ||
+      msg.startsWith('AUTH_AMBIGUOUS_TOKEN:') ||
+      msg.startsWith('INVALID_USER_ID:')
+    ) {
+      res.status(400).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (
+      msg.startsWith('SECURITY_USER_ID_SPOOFING_DETECTED:') ||
+      msg.startsWith('AUTH_POLICY_VIOLATION:')
+    ) {
+      res.status(403).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (msg.startsWith('FORBIDDEN_CROSS_USER_ACCESS:')) {
+      res.status(403).json({
+        error: redactSensitiveStrings(msg.replace('FORBIDDEN_CROSS_USER_ACCESS: ', '')),
+      });
+      return;
+    }
+    if (
+      msg.startsWith('GENERATION_NOT_FOUND:') ||
+      msg.startsWith('SAVED_GAME_NOT_FOUND:') ||
+      msg.startsWith('MANUAL_DRAW_NOT_FOUND:')
+    ) {
+      res.status(404).json({
+        error: msg,
+      });
+      return;
+    }
+    if (msg.startsWith('DUPLICATE_SAVED_GAME_BLOCKED:')) {
+      res.status(409).json({
+        error: msg,
+      });
+      return;
+    }
+    if (msg.startsWith('AUTH_FIREBASE_UNAVAILABLE:')) {
+      res.status(503).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (msg.startsWith('MANUAL_DRAW_PERSISTENCE_TAMPERED:')) {
+      res.status(500).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (
+      msg.startsWith('HMAC_SECRET_NOT_CONFIGURED:') ||
+      msg.startsWith('HMAC_SECRET_INVALID_STRENGTH:') ||
+      msg.startsWith('AUTH_FIREBASE_MISCONFIGURED:')
+    ) {
+      res.status(500).json({
+        error: 'Erro crítico de configuração criptográfica no servidor.',
+      });
+      return;
+    }
+
+    res.status(400).json({
+      error: redactSensitiveStrings(msg),
+    });
+  };
+
+  app.post('/api/combinatorial/auth/session', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? req.body
+        : {}) as Record<string, unknown>;
+
+      const rawAuthHeader = req.headers['authorization'] ?? req.headers['Authorization'];
+      const authHeader = Array.isArray(rawAuthHeader) ? rawAuthHeader[0] : rawAuthHeader;
+      const bearerFirebaseToken =
+        typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+          ? authHeader.slice('Bearer '.length).trim()
+          : '';
+
+      const bodyFirebaseToken =
+        typeof body.firebaseIdToken === 'string' && body.firebaseIdToken.trim().length > 0
+          ? body.firebaseIdToken.trim()
+          : typeof body.idToken === 'string' && body.idToken.trim().length > 0
+          ? body.idToken.trim()
+          : '';
+
+      if (
+        bearerFirebaseToken.length > 0 &&
+        bodyFirebaseToken.length > 0 &&
+        bearerFirebaseToken !== bodyFirebaseToken
+      ) {
+        throw new Error(
+          'AUTH_AMBIGUOUS_TOKEN: Divergência entre o Firebase ID Token do cabeçalho Authorization e o do corpo da requisição.'
+        );
+      }
+
+      const firebaseIdToken = bearerFirebaseToken || bodyFirebaseToken;
+      if (!firebaseIdToken) {
+        throw new Error(
+          'AUTH_UNAUTHENTICATED: Firebase ID Token obrigatório para criar sessão autenticada. O envio de body.userId sem prova criptográfica é bloqueado.'
+        );
+      }
+
+      if ('userId' in body && body.userId !== undefined) {
+        throw new Error(
+          'AUTH_ARBITRARY_USER_ID_REJECTED: Parâmetro body.userId não é aceito. A identidade é extraída exclusivamente da claim sub do Firebase ID Token verificado no servidor.'
+        );
+      }
+
+      if (firebaseIdToken.startsWith('msia_tok.')) {
+        throw new Error(
+          'AUTH_INVALID_TOKEN: Para troca de sessão, envie um Firebase ID Token oficial (JWT RS256), nunca um token interno msia_tok.'
+        );
+      }
+
+      const verifiedClaims = await firebaseIdTokenVerifier.verifyIdToken(firebaseIdToken, {
+        operationType: 'SESSION_EXCHANGE',
+      });
+      const verifiedUid = CombinatorialAuthGuard.assertValidUserIdFormat(verifiedClaims.uid);
+
+      const rawClientHeader = req.headers['x-user-id'] ?? req.headers['X-User-Id'];
+      const clientHeaderUserId = Array.isArray(rawClientHeader)
+        ? rawClientHeader[0]?.trim()
+        : typeof rawClientHeader === 'string'
+        ? rawClientHeader.trim()
+        : undefined;
+      if (
+        clientHeaderUserId &&
+        clientHeaderUserId.length > 0 &&
+        clientHeaderUserId !== verifiedUid
+      ) {
+        throw new Error(
+          `SECURITY_USER_ID_SPOOFING_DETECTED: Divergência entre identidade autenticada no Firebase ('${verifiedUid}') e cabeçalho x-user-id ('${clientHeaderUserId}').`
+        );
+      }
+
+      const nowMs = Date.now();
+      const firebaseRemainingMs = Math.max(60_000, verifiedClaims.expiresAtEpochSec * 1000 - nowMs);
+      const sessionTtlMs = Math.min(24 * 60 * 60 * 1000, firebaseRemainingMs);
+      const token = CombinatorialAuthGuard.issueServerSignedToken(verifiedUid, {
+        issuedAtEpochMs: nowMs,
+        ttlMs: sessionTtlMs,
+      });
+
+      res.json({
+        userId: verifiedUid,
+        token,
+        tokenType: 'Bearer',
+        expiresAtEpochMs: nowMs + sessionTtlMs,
+        authProvider: verifiedClaims.signInProvider ?? 'firebase',
+        firebaseProjectId: verifiedClaims.projectId,
+      });
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  });
+
+  app.get('/api/combinatorial/config', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const summary = combinatorialService.getConfigSummary(userId, req.query.contestNumber);
+      res.json(summary);
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  });
+
+  app.post('/api/combinatorial/config', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const updated = combinatorialService.updateBudgetConfig(userId, body);
+      res.json(updated);
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  });
+
+  app.post('/api/combinatorial/generate', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const result = combinatorialService.generateGames(userId, body);
+      res.json(result);
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  });
+
+  app.get('/api/combinatorial/generations/:id', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const result = combinatorialService.getGenerationById(userId, String(req.params.id ?? ''));
+      res.json(result);
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  });
+
+  const handleListCheckedGames = async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const list = combinatorialService.listSavedGames(
+        userId,
+        req.query.contestNumber,
+        req.query.checkAgainstContestNumber
+      );
+      res.json(list);
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  };
+
+  app.get('/api/combinatorial/games', handleListCheckedGames);
+  app.get('/api/combinatorial/my-games', handleListCheckedGames);
+  app.get('/api/combinatorial/my-games/check', handleListCheckedGames);
+
+  app.get('/api/combinatorial/manual-draws', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const result = combinatorialService.listManualDraws(userId);
+      res.json(result);
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  });
+
+  app.post('/api/combinatorial/manual-draws', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? req.body
+        : {}) as Record<string, unknown>;
+      const saved = combinatorialService.saveManualDraw(userId, body);
+      res.status(201).json(saved);
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  });
+
+  app.delete('/api/combinatorial/manual-draws/:contestNumber', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const removed = combinatorialService.deleteManualDraw(
+        userId,
+        String(req.params.contestNumber ?? '')
+      );
+      res.json(removed);
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  });
+
+  app.post('/api/combinatorial/games', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const saved = combinatorialService.saveGamesFromGeneration(userId, body);
+      res.status(201).json(saved);
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  });
+
+  app.patch('/api/combinatorial/games/:id', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const updated = combinatorialService.updateSavedGame(
+        userId,
+        String(req.params.id ?? ''),
+        body
+      );
+      res.json({ updatedGame: updated });
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  });
+
+  app.delete('/api/combinatorial/games/:id', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const deleted = combinatorialService.deleteSavedGame(userId, String(req.params.id ?? ''));
+      res.json(deleted);
+    } catch (err) {
+      handleCombinatorialError(res, err);
+    }
+  });
+
+  app.use('/api/combinatorial', (_req: Request, res: Response) => {
+    res.status(400).json({
+      error:
+        'Rota ou método combinatório não permitido. Consulte os endpoints documentados /api/combinatorial/*.',
+    });
+  });
+
+  // ============================================================================
+  // FASE 6: ENDPOINTS DO MOTOR DE INTELIGÊNCIA ARTIFICIAL EXPLICATIVA (Seção 11)
+  // - Validação estrita com Zod
+  // - Autenticação criptográfica por token validado no servidor (CombinatorialAuthGuard)
+  // - Proteção contra falsificação de x-user-id, prompt injection, rate limit e limite de custo
+  // ============================================================================
+  const handleAiError = (res: Response, err: unknown) => {
+    if (err && typeof err === 'object' && 'issues' in err) {
+      const issues = (err as { issues: ReadonlyArray<{ path?: unknown[]; message?: string }> })
+        .issues;
+      const details = issues
+        .map((i) => `${(i.path ?? []).join('.') || 'payload'}: ${i.message ?? 'inválido'}`)
+        .join('; ');
+      res.status(400).json({
+        error: `Parâmetros inválidos no motor de IA explicativa: ${details}`,
+      });
+      return;
+    }
+
+    const msg = err instanceof Error ? err.message : 'Erro ao processar explicação de IA.';
+    if (
+      msg.startsWith('AUTH_UNAUTHENTICATED:') ||
+      msg.startsWith('AUTH_INVALID_TOKEN:') ||
+      msg.startsWith('AUTH_TOKEN_REVOKED:') ||
+      msg.startsWith('AUTH_FIREBASE_CERTIFICATE_INVALID:') ||
+      msg.startsWith('AUTH_FIREBASE_CERTIFICATE_EXPIRED:')
+    ) {
+      res.status(401).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (
+      msg.startsWith('SECURITY_USER_ID_SPOOFING_DETECTED:') ||
+      msg.startsWith('FORBIDDEN_CROSS_USER_ACCESS:') ||
+      msg.startsWith('AUTH_POLICY_VIOLATION:')
+    ) {
+      res.status(403).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (
+      msg.startsWith('CONVERSATION_NOT_FOUND:') ||
+      msg.startsWith('SAVED_GAME_NOT_FOUND:') ||
+      msg.startsWith('GENERATION_NOT_FOUND:') ||
+      msg.startsWith('GENERATION_GAME_NOT_FOUND:')
+    ) {
+      res.status(404).json({
+        error: msg,
+      });
+      return;
+    }
+    if (msg.startsWith('AI_RATE_LIMIT_EXCEEDED:') || msg.startsWith('AI_COST_BUDGET_EXCEEDED:')) {
+      res.status(429).json({
+        error: msg,
+      });
+      return;
+    }
+    if (msg.startsWith('AI_FIRESTORE_CONCURRENCY_CONFLICT:')) {
+      res.status(409).json({
+        error: msg,
+      });
+      return;
+    }
+    if (
+      msg.startsWith('AI_FIRESTORE_UNAVAILABLE:') ||
+      msg.startsWith('AI_PERSISTENCE_TIMEOUT:') ||
+      msg.startsWith('AI_FIRESTORE_PERMISSION_DENIED:') ||
+      msg.startsWith('AUTH_FIREBASE_UNAVAILABLE:')
+    ) {
+      res.status(503).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (
+      msg.startsWith('AI_PERSISTENCE_TAMPERED:') ||
+      msg.startsWith('HMAC_SECRET_NOT_CONFIGURED:') ||
+      msg.startsWith('HMAC_SECRET_INVALID_STRENGTH:') ||
+      msg.startsWith('AUTH_FIREBASE_MISCONFIGURED:')
+    ) {
+      res.status(500).json({
+        error: 'Erro crítico de integridade ou configuração criptográfica no servidor.',
+      });
+      return;
+    }
+
+    res.status(400).json({
+      error: redactSensitiveStrings(msg),
+    });
+  };
+
+  app.get('/api/ai/health', (_req: Request, res: Response) => {
+    try {
+      res.json(aiService.getHealth());
+    } catch (err) {
+      handleAiError(res, err);
+    }
+  });
+
+  app.post('/api/ai/explain/number', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const result = await aiService.explainNumber(userId, body);
+      res.json(result);
+    } catch (err) {
+      handleAiError(res, err);
+    }
+  });
+
+  app.post('/api/ai/explain/game', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const result = await aiService.explainGame(userId, body);
+      res.json(result);
+    } catch (err) {
+      handleAiError(res, err);
+    }
+  });
+
+  app.post('/api/ai/explain/strategy', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const result = await aiService.explainStrategyComparison(userId, body);
+      res.json(result);
+    } catch (err) {
+      handleAiError(res, err);
+    }
+  });
+
+  app.post('/api/ai/explain/portfolio', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const result = await aiService.explainPortfolio(userId, body);
+      res.json(result);
+    } catch (err) {
+      handleAiError(res, err);
+    }
+  });
+
+  app.post('/api/ai/explain/report', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const result = await aiService.generateReport(userId, body);
+      res.json(result);
+    } catch (err) {
+      handleAiError(res, err);
+    }
+  });
+
+  app.post('/api/ai/chat', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const result = await aiService.chat(userId, body);
+      res.json(result);
+    } catch (err) {
+      handleAiError(res, err);
+    }
+  });
+
+  app.get('/api/ai/conversations', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const limitCheck = parsePositiveIntQueryParam(req.query.limit, 'limit');
+      if (!limitCheck.ok) {
+        res.status(400).json({ error: limitCheck.error });
+        return;
+      }
+      const cursor =
+        typeof req.query.cursor === 'string' && req.query.cursor.trim().length > 0
+          ? req.query.cursor.trim()
+          : null;
+      const result = await aiService.listConversationsAsync(userId, {
+        limit: limitCheck.value ?? undefined,
+        cursor,
+      });
+      res.json(result);
+    } catch (err) {
+      handleAiError(res, err);
+    }
+  });
+
+  app.get('/api/ai/conversations/:id', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const result = await aiService.getConversationByIdAsync(
+        userId,
+        String(req.params.id ?? '')
+      );
+      res.json(result);
+    } catch (err) {
+      handleAiError(res, err);
+    }
+  });
+
+  app.delete('/api/ai/conversations/:id', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const result = await aiService.deleteConversationAsync(
+        userId,
+        String(req.params.id ?? '')
+      );
+      res.json(result);
+    } catch (err) {
+      handleAiError(res, err);
+    }
+  });
+
+  app.use('/api/ai', (_req: Request, res: Response) => {
+    res.status(400).json({
+      error:
+        'Rota ou método do motor de IA explicativa não permitido. Consulte os endpoints documentados /api/ai/*.',
+    });
+  });
+
+  // ============================================================================
+  // FASE 7: ENDPOINTS DO MOTOR DE SIMULAÇÕES RETROSPECTIVAS E BACKTESTING CAUSAL
+  // - Protegidos pela mesma autenticação criptográfica msia_tok / Firebase (resolveVerifiedCombinatorialUserId)
+  // - Isolamento rigoroso por UID autenticado (HTTP 403/404 para acesso cruzado)
+  // - Zero Data Leakage e determinismo auditável
+  // ============================================================================
+  const handleBacktestingError = (res: Response, err: unknown) => {
+    if (err && typeof err === 'object' && 'issues' in err) {
+      const issues = (err as { issues: ReadonlyArray<{ path?: unknown[]; message?: string }> })
+        .issues;
+      const details = issues
+        .map((i) => `${(i.path ?? []).join('.') || 'payload'}: ${i.message ?? 'inválido'}`)
+        .join('; ');
+      res.status(400).json({
+        error: `Parâmetros inválidos no backtesting causal: ${details}`,
+      });
+      return;
+    }
+
+    const msg = err instanceof Error ? err.message : 'Erro ao executar simulação retrospectiva.';
+    if (
+      msg.startsWith('AUTH_UNAUTHENTICATED:') ||
+      msg.startsWith('AUTH_INVALID_TOKEN:') ||
+      msg.startsWith('AUTH_TOKEN_REVOKED:') ||
+      msg.startsWith('AUTH_FIREBASE_CERTIFICATE_INVALID:') ||
+      msg.startsWith('AUTH_FIREBASE_CERTIFICATE_EXPIRED:')
+    ) {
+      res.status(401).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (
+      msg.startsWith('SECURITY_USER_ID_SPOOFING_DETECTED:') ||
+      msg.startsWith('FORBIDDEN_CROSS_USER_ACCESS:') ||
+      msg.startsWith('AUTH_POLICY_VIOLATION:')
+    ) {
+      res.status(403).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (msg.startsWith('BACKTEST_NOT_FOUND:')) {
+      res.status(404).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (msg.startsWith('AUTH_FIREBASE_UNAVAILABLE:')) {
+      res.status(503).json({
+        error: redactSensitiveStrings(msg),
+      });
+      return;
+    }
+    if (
+      msg.startsWith('BACKTEST_PERSISTENCE_TAMPERED:') ||
+      msg.startsWith('HMAC_SECRET_NOT_CONFIGURED:') ||
+      msg.startsWith('HMAC_SECRET_INVALID_STRENGTH:') ||
+      msg.startsWith('AUTH_FIREBASE_MISCONFIGURED:')
+    ) {
+      res.status(500).json({
+        error: 'Erro crítico de integridade ou configuração criptográfica no servidor.',
+      });
+      return;
+    }
+
+    res.status(400).json({
+      error: redactSensitiveStrings(msg),
+    });
+  };
+
+  app.post('/api/backtesting/run', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const body = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+        ? req.body
+        : {}) as Record<string, unknown>;
+      const report = backtestService.runBacktest(userId, body);
+      res.status(201).json(report);
+    } catch (err) {
+      handleBacktestingError(res, err);
+    }
+  });
+
+  app.get('/api/backtesting/history', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const limitCheck = parsePositiveIntQueryParam(req.query.limit, 'limit');
+      if (!limitCheck.ok) {
+        res.status(400).json({ error: limitCheck.error });
+        return;
+      }
+      const result = backtestService.listHistory(userId, limitCheck.value ?? 20);
+      res.json(result);
+    } catch (err) {
+      handleBacktestingError(res, err);
+    }
+  });
+
+  app.get('/api/backtesting/history/:simulationId', async (req: Request, res: Response) => {
+    try {
+      const userId = await resolveVerifiedCombinatorialUserId(req);
+      const simulationId = String(req.params.simulationId ?? '');
+      const report = backtestService.getHistoryById(userId, simulationId);
+      res.json(report);
+    } catch (err) {
+      handleBacktestingError(res, err);
+    }
+  });
+
+  app.use('/api/backtesting', (_req: Request, res: Response) => {
+    res.status(400).json({
+      error:
+        'Rota ou método de backtesting não permitido. Utilize POST /api/backtesting/run, GET /api/backtesting/history ou GET /api/backtesting/history/:simulationId.',
+    });
+  });
+
+  return {
+    app,
+    historyStore,
+    statisticalService,
+    combinatorialService,
+    combinatorialRepo,
+    manualDrawRepo,
+    aiService,
+    backtestService,
+  };
+}
+
+async function startServer() {
+  const { app, historyStore } = createLotteryExpressApp();
+  const summary = historyStore.getSummaryResponse();
+  console.log(
+    `[Backend 3.1.3] PersistentOfficialHistoryStore initialized with ${summary.validatedContestsCount} validated official contests (#${summary.firstContestNumber} to #${summary.lastContestNumber}) from ${historyStore.getResolvedPrimaryFilePath()}. LocalIntegrity: ${summary.localIntegrityStatus}, CaixaStatus: ${summary.caixaUpdateStatus}.`
+  );
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const serverDir = path.dirname(fileURLToPath(import.meta.url));
+    const distPath = fs.existsSync(path.join(serverDir, 'index.html'))
+      ? serverDir
+      : path.join(serverDir, 'dist');
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('sw.js')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.endsWith('manifest.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+          }
+        },
+      })
+    );
+    app.get('*all', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[Server] Mega Sena Inteligente AI running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+if (process.env.VITEST !== 'true') {
+  startServer();
+}

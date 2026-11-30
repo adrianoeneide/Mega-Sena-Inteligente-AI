@@ -1,0 +1,30 @@
+export {
+  PersistentOfficialHistoryStore,
+  redactSensitiveStrings,
+  GetStatisticalAnalysis,
+  HistoricalStatisticsRepository,
+  StatisticalSnapshotRepository,
+  StatisticalEngine,
+  GameGenerationService,
+  CombinatorialAuthGuard,
+  CombinatorialPersistenceRepository,
+  CombinatorialGameEngine,
+  AiExplanationService,
+  ExplainableAiEngine,
+  AiProviderAdapter,
+  AiAuditRepository,
+  FirestoreAiAuditRepository,
+  CloudFirestoreRestTransport,
+  AiPersistenceMigrationService,
+  FirestoreHmacRotationService,
+  ServerHmacKeyManager,
+  FirebaseIdTokenVerifier,
+  WalkForwardBacktestEngine,
+  BacktestHistoryRepository,
+  BacktestService,
+  ProductionReadinessAuditor,
+  FROZEN_ARTIFACT_SHA256_MANIFEST,
+} from './PersistentOfficialHistoryStore';
+
+
+

@@ -1,0 +1,774 @@
+{
+  "entities": {
+    "Concurso": {
+      "title": "Concurso",
+      "description": "Registro oficial validado de um concurso da Mega-Sena (entidade Contest da Fase 3/10) com seis dezenas distintas entre 01 e 60, ordem do sorteio, premiação e rastreabilidade de origem.",
+      "type": "object",
+      "properties": {
+        "contestNumber": {
+          "type": "integer",
+          "description": "Número inteiro positivo do concurso (>= 1)."
+        },
+        "drawDate": {
+          "type": "string",
+          "format": "date",
+          "maxLength": 32,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Data oficial do sorteio no formato ISO YYYY-MM-DD."
+        },
+        "drawnNumbers": {
+          "type": "array",
+          "description": "Lista em ordem estritamente crescente de exatamente 6 dezenas distintas entre 1 e 60."
+        },
+        "numbers": {
+          "type": "array",
+          "description": "Campo padronizado Fase 3.1: lista em ordem estritamente crescente de exatamente 6 dezenas distintas entre 1 e 60."
+        },
+        "drawOrder": {
+          "type": "array",
+          "description": "Ordem original das 6 dezenas no sorteio quando disponível na fonte oficial, ou null."
+        },
+        "accumulated": {
+          "type": "boolean",
+          "description": "Indicador oficial de acumulação da faixa principal."
+        },
+        "prizeInformation": {
+          "type": "object",
+          "description": "Informações verificadas de premiação em centavos inteiros (Sena, Quina, Quadra)."
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Identificação da fonte oficial dos dados (CAIXA ECONÔMICA FEDERAL)."
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "URL oficial exata consultada na coleta."
+        },
+        "sourceFetchedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64,
+          "description": "Data e hora ISO-8601 UTC da coleta na fonte oficial."
+        },
+        "importedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64,
+          "description": "Campo padronizado Fase 3.1: data e hora ISO-8601 UTC da importação."
+        },
+        "payloadHash": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-fA-F0-9]{64}$",
+          "description": "Hash SHA-256 calculado (função de hash criptográfico) do conteúdo original para verificação de integridade e idempotência."
+        },
+        "sourceHash": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-fA-F0-9]{64}$",
+          "description": "Campo padronizado Fase 3.1: hash SHA-256 calculado para verificação de integridade do conteúdo."
+        },
+        "validationStatus": {
+          "type": "string",
+          "enum": [
+            "PENDING_VALIDATION",
+            "VALIDATED",
+            "REJECTED",
+            "NEEDS_REVIEW",
+            "SUPERSEDED"
+          ],
+          "maxLength": 32,
+          "description": "Estado de validação do concurso."
+        },
+        "validationVersion": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Versão das regras do validador estrutural e histórico."
+        },
+        "schemaVersion": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Versão do schema do documento persistido (ex: 3.1.0)."
+        },
+        "validatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64,
+          "description": "Data e hora ISO-8601 UTC da validação."
+        },
+        "importBatchId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Identificador do lote de importação."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "contestNumber",
+        "drawDate",
+        "drawnNumbers",
+        "numbers",
+        "source",
+        "sourceUrl",
+        "sourceFetchedAt",
+        "importedAt",
+        "payloadHash",
+        "sourceHash",
+        "validationStatus",
+        "validationVersion",
+        "schemaVersion",
+        "importBatchId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ImportBatch": {
+      "title": "ImportBatch",
+      "description": "Registro administrativo de lote de importação histórica ou incremental.",
+      "type": "object",
+      "properties": {
+        "batchId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["INITIAL_FULL", "INCREMENTAL_SYNC", "SELECTIVE_REPROCESS", "OFFICIAL_FILE_IMPORT"],
+          "maxLength": 64
+        },
+        "source": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "startedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "finishedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["IN_PROGRESS", "COMPLETED", "PARTIAL_WITH_FAILURES", "FAILED"],
+          "maxLength": 32
+        },
+        "startContestNumber": {
+          "type": "integer"
+        },
+        "endContestNumber": {
+          "type": "integer"
+        },
+        "totalIdentified": {
+          "type": "integer"
+        },
+        "importedValidatedCount": {
+          "type": "integer"
+        },
+        "skippedIdempotentCount": {
+          "type": "integer"
+        },
+        "rejectedCount": {
+          "type": "integer"
+        },
+        "needsReviewCount": {
+          "type": "integer"
+        },
+        "pendingCount": {
+          "type": "integer"
+        },
+        "failedNetworkCount": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "batchId",
+        "mode",
+        "source",
+        "sourceUrl",
+        "startedAt",
+        "status",
+        "totalIdentified",
+        "importedValidatedCount",
+        "skippedIdempotentCount",
+        "rejectedCount",
+        "needsReviewCount",
+        "pendingCount",
+        "failedNetworkCount"
+      ]
+    },
+    "ImportAuditLog": {
+      "title": "ImportAuditLog",
+      "description": "Log administrativo de auditoria de importação, rejeição, divergência ou substituição oficial (SUPERSEDED).",
+      "type": "object",
+      "properties": {
+        "logId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "batchId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "contestNumber": {
+          "type": "integer"
+        },
+        "eventType": {
+          "type": "string",
+          "enum": [
+            "IMPORTED_VALIDATED",
+            "SKIPPED_IDEMPOTENT",
+            "REJECTED_INVALID",
+            "FLAGGED_NEEDS_REVIEW",
+            "SUPERSEDED_BY_OFFICIAL_CORRECTION",
+            "NETWORK_OR_HTTP_FAILURE"
+          ],
+          "maxLength": 64
+        },
+        "operatorId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 1024
+        },
+        "previousHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "newHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "logId",
+        "batchId",
+        "contestNumber",
+        "eventType",
+        "operatorId",
+        "reason",
+        "createdAt"
+      ]
+    },
+    "SystemLotteryDataConfig": {
+      "title": "SystemLotteryDataConfig",
+      "description": "Metadados globais da base histórica oficial e preço de referência da aposta simples em centavos.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "firstValidatedContestNumber": {
+          "type": "integer"
+        },
+        "lastValidatedContestNumber": {
+          "type": "integer"
+        },
+        "lastValidatedDrawDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "totalValidatedContests": {
+          "type": "integer"
+        },
+        "unitBetPriceCents": {
+          "type": "integer"
+        },
+        "unitBetPriceSource": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "unitBetPriceReferenceDate": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "defaultContestBudgetCents": {
+          "type": "integer"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "id",
+        "totalValidatedContests",
+        "unitBetPriceCents",
+        "unitBetPriceSource",
+        "unitBetPriceReferenceDate",
+        "defaultContestBudgetCents",
+        "updatedAt"
+      ]
+    },
+    "AdminIdentity": {
+      "title": "AdminIdentity",
+      "description": "Registro de administrador verificado para leitura restrita de auditoria.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 256
+        }
+      },
+      "required": ["uid", "email"]
+    },
+    "StatisticalSnapshot": {
+      "title": "StatisticalSnapshot",
+      "description": "Snapshot determinístico das métricas estatísticas calculadas até um concurso de corte específico.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "contestCutoff": {
+          "type": "integer"
+        },
+        "analysisWindow": {
+          "type": "string",
+          "enum": ["ALL_HISTORY", "LAST_50", "LAST_100", "LAST_200"],
+          "maxLength": 32
+        },
+        "frequencyByNumber": {
+          "type": "object"
+        },
+        "currentDelayByNumber": {
+          "type": "object"
+        },
+        "categoryByNumber": {
+          "type": "object"
+        },
+        "calculatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "algorithmVersion": {
+          "type": "string",
+          "maxLength": 32
+        }
+      },
+      "required": [
+        "id",
+        "contestCutoff",
+        "analysisWindow",
+        "frequencyByNumber",
+        "currentDelayByNumber",
+        "categoryByNumber",
+        "calculatedAt",
+        "algorithmVersion"
+      ]
+    },
+    "UserConfig": {
+      "title": "UserConfig",
+      "description": "Configurações privadas e orçamento do usuário autenticado (valores monetários em centavos).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "budgetPerContestCents": {
+          "type": "integer"
+        },
+        "unitBetPriceCents": {
+          "type": "integer"
+        },
+        "selectedStrategy": {
+          "type": "string",
+          "enum": ["MISTA"],
+          "maxLength": 32
+        },
+        "hotMin": { "type": "integer" },
+        "hotMax": { "type": "integer" },
+        "midMin": { "type": "integer" },
+        "midMax": { "type": "integer" },
+        "coldMin": { "type": "integer" },
+        "coldMax": { "type": "integer" },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "userId",
+        "budgetPerContestCents",
+        "unitBetPriceCents",
+        "selectedStrategy",
+        "hotMin",
+        "hotMax",
+        "midMin",
+        "midMax",
+        "coldMin",
+        "coldMax",
+        "updatedAt"
+      ]
+    },
+    "GeneratedGame": {
+      "title": "GeneratedGame",
+      "description": "Combinação experimental de 6 dezenas gerada para estudo/simulação sob isolamento de usuário.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "contestTarget": { "type": "integer" },
+        "numbers": { "type": "array" },
+        "strategy": {
+          "type": "string",
+          "enum": ["MISTA"],
+          "maxLength": 32
+        },
+        "generationParameters": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "generatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "budgetReferenceCents": { "type": "integer" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "contestTarget",
+        "numbers",
+        "strategy",
+        "generationParameters",
+        "generatedAt",
+        "budgetReferenceCents"
+      ]
+    },
+    "BettingSession": {
+      "title": "BettingSession",
+      "description": "Sessão de organização de jogos e controle orçamentário por concurso (valores em centavos).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "contestId": { "type": "integer" },
+        "budgetLimitCents": { "type": "integer" },
+        "unitPriceCents": { "type": "integer" },
+        "games": { "type": "array" },
+        "totalCostCents": { "type": "integer" },
+        "actualResult": { "type": "array" },
+        "prizeResultCents": { "type": "integer" },
+        "status": {
+          "type": "string",
+          "enum": ["OPEN", "SETTLED"],
+          "maxLength": 24
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "contestId",
+        "budgetLimitCents",
+        "unitPriceCents",
+        "games",
+        "totalCostCents",
+        "actualResult",
+        "prizeResultCents",
+        "status",
+        "createdAt"
+      ]
+    },
+    "AiConversationThread": {
+      "title": "AiConversationThread",
+      "description": "Thread persistente e isolada por usuário do Chat Explicativo da Fase 6, gravada exclusivamente pelo backend com selo criptográfico HMAC-SHA256.",
+      "type": "object",
+      "properties": {
+        "conversationId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9._:@-]+$"
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "contestNumber": {
+          "type": "integer"
+        },
+        "createdAtUtc": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "updatedAtUtc": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "expiresAtUtc": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "messages": {
+          "type": "array"
+        },
+        "snapshotId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "inputHistoryHash": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-fA-F0-9]{64}$"
+        },
+        "threadHmacSha256": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-fA-F0-9]{64}$"
+        },
+        "version": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "conversationId",
+        "userId",
+        "title",
+        "contestNumber",
+        "createdAtUtc",
+        "updatedAtUtc",
+        "messages",
+        "snapshotId",
+        "inputHistoryHash",
+        "threadHmacSha256",
+        "version"
+      ]
+    },
+    "AiAuditRecord": {
+      "title": "AiAuditRecord",
+      "description": "Registro auditável imutável de explicação de IA da Fase 6, com minimização de contexto, SHA-256 e HMAC-SHA256 gerenciados exclusivamente pelo backend.",
+      "type": "object",
+      "properties": {
+        "auditId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "requestId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9._:@-]+$"
+        },
+        "timestampUtc": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "expiresAtUtc": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64
+        },
+        "explanationType": {
+          "type": "string",
+          "enum": ["NUMBER", "GAME", "STRATEGY_COMPARISON", "PORTFOLIO", "CHAT", "REPORT"],
+          "maxLength": 32
+        },
+        "contestNumber": {
+          "type": "integer"
+        },
+        "snapshotId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "inputHistoryHash": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "statisticalEngineVersion": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "combinatorialEngineVersion": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "aiEngineVersion": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "aiPolicyVersion": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "providerId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "modelId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "externalProviderConnected": {
+          "type": "boolean"
+        },
+        "requestStatus": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "safetyValidationPassed": {
+          "type": "boolean"
+        },
+        "violationsCorrectedCount": {
+          "type": "integer"
+        },
+        "minimizedContextSummary": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "recordIntegritySha256": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-fA-F0-9]{64}$"
+        },
+        "recordHmacSha256": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-fA-F0-9]{64}$"
+        }
+      },
+      "required": [
+        "auditId",
+        "requestId",
+        "userId",
+        "timestampUtc",
+        "explanationType",
+        "contestNumber",
+        "snapshotId",
+        "inputHistoryHash",
+        "statisticalEngineVersion",
+        "combinatorialEngineVersion",
+        "aiEngineVersion",
+        "aiPolicyVersion",
+        "providerId",
+        "modelId",
+        "externalProviderConnected",
+        "requestStatus",
+        "safetyValidationPassed",
+        "violationsCorrectedCount",
+        "minimizedContextSummary",
+        "recordIntegritySha256",
+        "recordHmacSha256"
+      ]
+    }
+  },
+  "firestore": {
+    "/contests/{contestId}": {
+      "schema": { "$ref": "#/entities/Concurso" },
+      "description": "Coleção pública somente leitura de concursos oficiais VALIDATED da Mega-Sena (concursos PENDING_VALIDATION/REJECTED/NEEDS_REVIEW restritos a admin; escrita pelo cliente bloqueada)."
+    },
+    "/import_batches/{batchId}": {
+      "schema": { "$ref": "#/entities/ImportBatch" },
+      "description": "Coleção administrativa de lotes de importação histórica e incremental."
+    },
+    "/import_audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ImportAuditLog" },
+      "description": "Coleção administrativa de logs de auditoria de importação e correções oficiais."
+    },
+    "/system_config/{configDocId}": {
+      "schema": { "$ref": "#/entities/SystemLotteryDataConfig" },
+      "description": "Documento de configuração global (/system_config/lottery_data) somente leitura para clientes."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminIdentity" },
+      "description": "Coleção de identidades administrativas verificadas."
+    },
+    "/statistical_snapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/StatisticalSnapshot" },
+      "description": "Coleção pública somente leitura de snapshots estatísticos determinísticos."
+    },
+    "/users/{userId}/config/{configId}": {
+      "schema": { "$ref": "#/entities/UserConfig" },
+      "description": "Configuração privada do usuário isolada por UID."
+    },
+    "/users/{userId}/generated_games/{gameId}": {
+      "schema": { "$ref": "#/entities/GeneratedGame" },
+      "description": "Jogos gerados privados do usuário isolados por UID."
+    },
+    "/users/{userId}/betting_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/BettingSession" },
+      "description": "Sessões de orçamento e jogos registrados isoladas por UID."
+    },
+    "/aiConversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/AiConversationThread" },
+      "description": "Conversas persistentes da IA explicativa (Fase 6.2), gerenciadas exclusivamente pelo backend autenticado via Admin/REST com isolamento estrito por userId; acesso direto do cliente bloqueado nas regras."
+    },
+    "/aiAuditRecords/{auditId}": {
+      "schema": { "$ref": "#/entities/AiAuditRecord" },
+      "description": "Registros imutáveis de auditoria científica e segurança da IA (Fase 6.2), gerenciados exclusivamente pelo backend; acesso direto do cliente bloqueado nas regras."
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "MEGA SENA INTELIGENTE AI",
+  "description": "Plataforma de análise estatística determinística, organização, diversificação e simulação de estratégias para a Mega-Sena.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
