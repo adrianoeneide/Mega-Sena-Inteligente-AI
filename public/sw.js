@@ -10,7 +10,7 @@
  * 3. Mantém navegação do shell funcional em modo offline sem expor ou persistir dados privados.
  */
 
-const SHELL_CACHE_VERSION = 'msia-static-shell-v8-0-0';
+const SHELL_CACHE_VERSION = 'msia-static-shell-v8-0-1';
 
 const PRECACHE_SHELL_URLS = [
   '/',

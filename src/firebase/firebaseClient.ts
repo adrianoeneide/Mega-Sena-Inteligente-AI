@@ -72,5 +72,14 @@ export async function signOutUser(): Promise<void> {
 }
 
 export function subscribeToAuthChanges(callback: (user: User | null) => void): () => void {
-  return onAuthStateChanged(auth, callback);
+  try {
+    return onAuthStateChanged(
+      auth,
+      (user) => callback(user),
+      () => callback(null)
+    );
+  } catch {
+    callback(null);
+    return () => undefined;
+  }
 }

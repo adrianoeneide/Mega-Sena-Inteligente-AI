@@ -180,10 +180,13 @@ export function createLotteryExpressApp(
     );
 
     const isApiPath = reqPath.startsWith('/api/');
-    const enforceStrictFrameDeny =
-      isApiPath || process.env.NODE_ENV === 'production' || process.env.VITEST === 'true';
-    if (enforceStrictFrameDeny) {
+    if (isApiPath) {
       res.setHeader('X-Frame-Options', 'DENY');
+    } else {
+      res.setHeader(
+        'Content-Security-Policy',
+        "frame-ancestors 'self' https://*.ai.studio https://aistudio.google.com"
+      );
     }
 
     const isNoStoreApiRoute =
@@ -899,8 +902,21 @@ export function createLotteryExpressApp(
         );
       }
 
+      const firstHeaderValue = (val: string | string[] | undefined): string | undefined =>
+        Array.isArray(val) ? val[0]?.trim() : typeof val === 'string' ? val.trim() : undefined;
+      const originHeader = firstHeaderValue(req.headers['origin'] ?? req.headers['Origin']);
+      const refererHeader = firstHeaderValue(req.headers['referer'] ?? req.headers['Referer']);
+      const hostHeader = firstHeaderValue(req.headers['x-forwarded-host'] ?? req.headers['host']);
+      const protoHeader =
+        firstHeaderValue(req.headers['x-forwarded-proto']) === 'http' ? 'http' : 'https';
+      const requestReferer =
+        originHeader ||
+        refererHeader ||
+        (hostHeader ? `${protoHeader}://${hostHeader}/` : undefined);
+
       const verifiedClaims = await firebaseIdTokenVerifier.verifyIdToken(firebaseIdToken, {
         operationType: 'SESSION_EXCHANGE',
+        requestReferer,
       });
       const verifiedUid = CombinatorialAuthGuard.assertValidUserIdFormat(verifiedClaims.uid);
 
@@ -1461,8 +1477,323 @@ export function createLotteryExpressApp(
   };
 }
 
+/**
+ * Cria instância Express resiliente em Modo Degradado Seguro quando `COMBINATORIAL_AUTH_HMAC_SECRET`
+ * não está configurada no ambiente publicado:
+ * - Serve normalmente o frontend SPA (`dist/index.html` + assets estáticos) com CSP `frame-ancestors`.
+ * - Mantém operacionais os endpoints públicos somente leitura (`/api/lottery/*` e `/api/statistics/*`).
+ * - Responde HTTP 503 `DEGRADED` em `/api/health/readiness`.
+ * - Mantém bloqueio estrito (*fail-closed* HTTP 503) em todas as rotas autenticadas (`/api/combinatorial/*`,
+ *   `/api/ai/*`, `/api/backtesting/*` e `POST /api/lottery/sync`) sem jamais emitir tokens nem usar segredo fraco.
+ */
+export function createDegradedPublicExpressApp(
+  reasonCode: string,
+  customStore?: PersistentOfficialHistoryStoreType
+): {
+  readonly app: Express;
+  readonly historyStore: PersistentOfficialHistoryStoreType;
+} {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '256kb' }));
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const reqPath = (req.path || req.originalUrl || '').toLowerCase();
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader(
+      'Permissions-Policy',
+      'camera=(), microphone=(), geolocation=(), payment=(), usb=()'
+    );
+
+    const isApiPath = reqPath.startsWith('/api/');
+    if (isApiPath) {
+      res.setHeader('X-Frame-Options', 'DENY');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Pragma', 'no-cache');
+    } else {
+      res.setHeader(
+        'Content-Security-Policy',
+        "frame-ancestors 'self' https://*.ai.studio https://aistudio.google.com"
+      );
+    }
+
+    next();
+  });
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const rawUrl = req.originalUrl || req.url || '';
+    let decodedUrl = rawUrl;
+    try {
+      decodedUrl = decodeURIComponent(rawUrl);
+    } catch {
+      res.status(400).json({ error: 'URL malformada rejeitada.' });
+      return;
+    }
+
+    const lower = decodedUrl.toLowerCase();
+    const isViteDevRuntime =
+      process.env.NODE_ENV !== 'production' && process.env.VITEST !== 'true';
+    const hasPathTraversal =
+      lower.includes('..') || lower.includes('%2e') || lower.includes('\\');
+    const isViteSourceModule =
+      !hasPathTraversal &&
+      (lower.startsWith('/src/') ||
+        lower.startsWith('/@fs/') ||
+        (isViteDevRuntime &&
+          (lower.startsWith('/@vite/') ||
+            lower.startsWith('/@id/') ||
+            lower.startsWith('/@react-refresh') ||
+            lower.startsWith('/node_modules/.vite/') ||
+            lower.startsWith('/node_modules/vite/dist/client/'))));
+    const isViteDevFirebaseModuleImport =
+      !hasPathTraversal &&
+      isViteDevRuntime &&
+      (lower === '/firebase-applet-config.json?import' ||
+        lower.startsWith('/firebase-applet-config.json?import&'));
+    const blockedPatterns = [
+      '..',
+      '%2e',
+      '\\',
+      '/.env',
+      'checkpoint',
+      'backup.json',
+      'raw_audit_log',
+      'service_account',
+      'credentials',
+      'firestore.rules',
+      'firebase-applet-config',
+      'firebase-blueprint',
+    ];
+    const isBlockedDataOrScriptPath =
+      !isViteSourceModule &&
+      (lower.includes('/data/') ||
+        lower.startsWith('/data') ||
+        lower.includes('/scripts/') ||
+        lower.startsWith('/scripts'));
+    const isApiRoute = lower.startsWith('/api/');
+
+    if (
+      !isViteDevFirebaseModuleImport &&
+      (isBlockedDataOrScriptPath ||
+        blockedPatterns.some((pattern) => lower.includes(pattern)) ||
+        (!isApiRoute &&
+          !isViteSourceModule &&
+          (lower.endsWith('.json') || lower.endsWith('.mjs') || lower.endsWith('.env'))))
+    ) {
+      res.status(403).json({
+        error:
+          'Acesso negado: arquivos internos, checkpoints, logs de auditoria e configurações não são expostos publicamente.',
+      });
+      return;
+    }
+
+    next();
+  });
+
+  const historyStore = customStore ?? new PersistentOfficialHistoryStore();
+  const statisticalHistoryRepo = new HistoricalStatisticsRepository(historyStore);
+  const statisticalSnapshotRepo = new StatisticalSnapshotRepository();
+  const statisticalService: GetStatisticalAnalysisType = new GetStatisticalAnalysis(
+    statisticalHistoryRepo,
+    statisticalSnapshotRepo
+  );
+
+  app.get('/api/health/readiness', (_req: Request, res: Response) => {
+    const historySummary = historyStore.getSummaryResponse();
+    const officialCacheHealthy =
+      historySummary.validatedContestsCount >= 3080 &&
+      historySummary.localIntegrityStatus === 'HEALTHY_COMPLETE';
+    res.status(503).json({
+      status: 'DEGRADED',
+      degradedMode: true,
+      degradedReason: reasonCode,
+      artifactVersion: ARTIFACT_VERSION,
+      checkedAtUtc: new Date().toISOString(),
+      subsystems: {
+        officialHistoryCache: {
+          status: officialCacheHealthy ? 'HEALTHY' : 'DEGRADED',
+          validatedContestsCount: historySummary.validatedContestsCount,
+          expectedMinContests: 3080,
+          firstContestNumber: historySummary.firstContestNumber,
+          lastContestNumber: historySummary.lastContestNumber,
+          localIntegrityStatus: historySummary.localIntegrityStatus,
+        },
+        hkdfKeyManager: {
+          status: 'UNAVAILABLE',
+          configured: false,
+          hkdfDomainSeparationEnabled: true,
+          isolatedDomainsCount: 5,
+          previousKeysCount: 0,
+        },
+        aiEngine: {
+          status: 'DEGRADED',
+        },
+        backtestingEngine: {
+          status: 'DEGRADED',
+          engineVersion: '7.0.0',
+          zeroDataLeakageEnforced: true,
+        },
+      },
+    });
+  });
+
+  // Endpoints públicos somente leitura da Base Oficial CAIXA (#1 a #3080)
+  app.get('/api/lottery/summary', (_req: Request, res: Response) => {
+    res.json(historyStore.getSummaryResponse());
+  });
+
+  app.get('/api/lottery/contests', (req: Request, res: Response) => {
+    const rawDirection = typeof req.query.direction === 'string' ? req.query.direction : 'desc';
+    if (rawDirection !== 'asc' && rawDirection !== 'desc') {
+      res.status(400).json({ error: "Parâmetro 'direction' inválido: utilize 'asc' ou 'desc'." });
+      return;
+    }
+    const pageCheck = parsePositiveIntQueryParam(req.query.page, 'page');
+    const pageSizeCheck = parsePositiveIntQueryParam(req.query.pageSize, 'pageSize');
+    const searchCheck = parsePositiveIntQueryParam(req.query.search, 'search');
+    const minCheck = parsePositiveIntQueryParam(req.query.minContest, 'minContest');
+    const maxCheck = parsePositiveIntQueryParam(req.query.maxContest, 'maxContest');
+    for (const check of [pageCheck, pageSizeCheck, searchCheck, minCheck, maxCheck]) {
+      if (!check.ok) {
+        res.status(400).json({ error: check.error });
+        return;
+      }
+    }
+    const startDateIso =
+      typeof req.query.startDate === 'string' && req.query.startDate.trim().length > 0
+        ? req.query.startDate.trim()
+        : undefined;
+    const endDateIso =
+      typeof req.query.endDate === 'string' && req.query.endDate.trim().length > 0
+        ? req.query.endDate.trim()
+        : undefined;
+    if (startDateIso && !ISO_DATE_PARAM_REGEX.test(startDateIso)) {
+      res.status(400).json({ error: "Parâmetro 'startDate' inválido: formato esperado YYYY-MM-DD." });
+      return;
+    }
+    if (endDateIso && !ISO_DATE_PARAM_REGEX.test(endDateIso)) {
+      res.status(400).json({ error: "Parâmetro 'endDate' inválido: formato esperado YYYY-MM-DD." });
+      return;
+    }
+    res.json(
+      historyStore.queryContests({
+        direction: rawDirection,
+        page: pageCheck.value ?? 1,
+        pageSize: pageSizeCheck.value ?? 20,
+        searchContestNumber: searchCheck.value ?? undefined,
+        minContestNumber: minCheck.value ?? undefined,
+        maxContestNumber: maxCheck.value ?? undefined,
+        startDateIso,
+        endDateIso,
+      })
+    );
+  });
+
+  app.get('/api/lottery/contests/:contestNumber', (req: Request, res: Response) => {
+    const rawNum = String(req.params.contestNumber ?? '').trim();
+    if (!/^\d+$/.test(rawNum)) {
+      res.status(400).json({ error: 'Número de concurso inválido.' });
+      return;
+    }
+    const contestNumber = Number.parseInt(rawNum, 10);
+    const contest = historyStore.getValidatedContestByNumber(contestNumber);
+    if (!contest) {
+      res.status(404).json({ error: `Concurso #${contestNumber} não encontrado na base validada.` });
+      return;
+    }
+    res.json(contest);
+  });
+
+  app.get('/api/lottery/reconciliation', (_req: Request, res: Response) => {
+    res.json(historyStore.getReconciliationReport());
+  });
+
+  const handleDegradedStat = (
+    req: Request,
+    res: Response,
+    handler: (q: Record<string, unknown>) => unknown
+  ) => {
+    try {
+      res.json(handler((req.query ?? {}) as Record<string, unknown>));
+    } catch (err) {
+      res.status(400).json({
+        error: redactSensitiveStrings(
+          err instanceof Error ? err.message : 'Erro ao processar análise estatística.'
+        ),
+      });
+    }
+  };
+
+  app.get('/api/statistics/summary', (req, res) =>
+    handleDegradedStat(req, res, (q) => statisticalService.getSummary(q))
+  );
+  app.get('/api/statistics/frequencies', (req, res) =>
+    handleDegradedStat(req, res, (q) => statisticalService.getFrequencies(q))
+  );
+  app.get('/api/statistics/delays', (req, res) =>
+    handleDegradedStat(req, res, (q) => statisticalService.getDelays(q))
+  );
+  app.get('/api/statistics/distributions', (req, res) =>
+    handleDegradedStat(req, res, (q) => statisticalService.getDistributions(q))
+  );
+  app.get('/api/statistics/sums', (req, res) =>
+    handleDegradedStat(req, res, (q) => statisticalService.getSums(q))
+  );
+  app.get('/api/statistics/sequences', (req, res) =>
+    handleDegradedStat(req, res, (q) => statisticalService.getSequences(q))
+  );
+  app.get('/api/statistics/co-occurrences', (req, res) =>
+    handleDegradedStat(req, res, (q) => statisticalService.getCoOccurrences(q))
+  );
+  app.get('/api/statistics/classification', (req, res) =>
+    handleDegradedStat(req, res, (q) => statisticalService.getClassification(q))
+  );
+
+  const respondDegradedFailClosed = (_req: Request, res: Response) => {
+    res.status(503).json({
+      error:
+        'Serviço autenticado temporariamente indisponível: configure a variável segura COMBINATORIAL_AUTH_HMAC_SECRET no ambiente de publicação.',
+      degradedMode: true,
+      degradedReason: reasonCode,
+    });
+  };
+
+  app.all('/api/lottery/sync', respondDegradedFailClosed);
+  app.use('/api/combinatorial', respondDegradedFailClosed);
+  app.use('/api/ai', respondDegradedFailClosed);
+  app.use('/api/backtesting', respondDegradedFailClosed);
+
+  return { app, historyStore };
+}
+
 async function startServer() {
-  const { app, historyStore } = createLotteryExpressApp();
+  let app: Express;
+  let historyStore: PersistentOfficialHistoryStoreType;
+
+  try {
+    const initialized = createLotteryExpressApp();
+    app = initialized.app;
+    historyStore = initialized.historyStore;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'HMAC_SECRET_NOT_CONFIGURED';
+    const isHmacConfigError =
+      msg.startsWith('HMAC_SECRET_NOT_CONFIGURED') ||
+      msg.startsWith('HMAC_SECRET_INVALID_STRENGTH');
+
+    if (!isHmacConfigError) {
+      throw err;
+    }
+
+    const reasonCode = msg.split(':')[0] || 'HMAC_SECRET_NOT_CONFIGURED';
+    console.warn(
+      `[Server] Iniciando em modo degradado seguro (${reasonCode}): frontend estático, histórico oficial e estatísticas ativos; rotas autenticadas permanecem bloqueadas (HTTP 503) até configurar COMBINATORIAL_AUTH_HMAC_SECRET.`
+    );
+    const degraded = createDegradedPublicExpressApp(reasonCode);
+    app = degraded.app;
+    historyStore = degraded.historyStore;
+  }
+
   const summary = historyStore.getSummaryResponse();
   console.log(
     `[Backend 3.1.3] PersistentOfficialHistoryStore initialized with ${summary.validatedContestsCount} validated official contests (#${summary.firstContestNumber} to #${summary.lastContestNumber}) from ${historyStore.getResolvedPrimaryFilePath()}. LocalIntegrity: ${summary.localIntegrityStatus}, CaixaStatus: ${summary.caixaUpdateStatus}.`
@@ -1477,13 +1808,14 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const serverDir = path.dirname(fileURLToPath(import.meta.url));
-    const distPath = fs.existsSync(path.join(serverDir, 'index.html'))
-      ? serverDir
-      : path.join(serverDir, 'dist');
+    const nestedDistPath = path.join(serverDir, 'dist');
+    const distPath = fs.existsSync(path.join(nestedDistPath, 'index.html'))
+      ? nestedDistPath
+      : serverDir;
     app.use(
       express.static(distPath, {
         setHeaders: (res, filePath) => {
-          if (filePath.endsWith('sw.js')) {
+          if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
             res.setHeader('Cache-Control', 'no-cache');
           } else if (filePath.endsWith('manifest.webmanifest')) {
             res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
@@ -1492,6 +1824,7 @@ async function startServer() {
       })
     );
     app.get('*all', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

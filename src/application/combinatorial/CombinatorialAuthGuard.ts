@@ -246,9 +246,22 @@ export class CombinatorialAuthGuard {
         }
       }
     } else if (opts.firebaseIdTokenVerifier && bearerToken.startsWith('eyJ')) {
+      const firstHeaderVal = (val: string | string[] | undefined): string | undefined =>
+        Array.isArray(val) ? val[0]?.trim() : typeof val === 'string' ? val.trim() : undefined;
+      const originHeader = firstHeaderVal(headers['origin'] ?? headers['Origin']);
+      const refererHeader = firstHeaderVal(headers['referer'] ?? headers['Referer']);
+      const hostHeader = firstHeaderVal(headers['x-forwarded-host'] ?? headers['host']);
+      const protoHeader =
+        firstHeaderVal(headers['x-forwarded-proto']) === 'http' ? 'http' : 'https';
+      const requestReferer =
+        originHeader ||
+        refererHeader ||
+        (hostHeader ? `${protoHeader}://${hostHeader}/` : undefined);
+
       const claims = await opts.firebaseIdTokenVerifier.verifyIdToken(bearerToken, {
         checkRevoked: opts.checkRevoked,
         operationType: opts.operationType,
+        requestReferer,
       });
       const cleanUid = CombinatorialAuthGuard.assertValidUserIdFormat(claims.uid);
       verifiedIdentity = {

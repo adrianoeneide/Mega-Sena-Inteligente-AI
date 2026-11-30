@@ -73,6 +73,7 @@ export type FirebaseTokenRevocationChecker = (
 
 export interface FirebaseIdTokenVerifierOptions {
   readonly expectedProjectId?: string;
+  readonly firebaseWebApiKey?: string;
   readonly clockSkewSeconds?: number;
   readonly expClockSkewSeconds?: number;
   readonly requestTimeoutMs?: number;
@@ -82,6 +83,7 @@ export interface FirebaseIdTokenVerifierOptions {
   readonly checkRevokedViaIdentityToolkit?: boolean;
   readonly revocationPolicy?: FirebaseRevocationPolicy;
   readonly googleAuth?: GoogleAuth;
+  readonly fetchImpl?: typeof fetch;
 }
 
 const GOOGLE_FIREBASE_X509_CERTS_URL =
@@ -142,6 +144,81 @@ function decodeJwtSegmentJson<T>(segment: string, label: string): T {
   }
 }
 
+const REVOKED_IDENTITY_TOOLKIT_ERROR_CODES = new Set([
+  'INVALID_ID_TOKEN',
+  'TOKEN_EXPIRED',
+  'USER_DISABLED',
+  'USER_NOT_FOUND',
+  'CREDENTIAL_TOO_OLD_LOGIN_AGAIN',
+]);
+
+function sanitizeOutboundReferer(rawCandidate?: string): string | undefined {
+  const candidates = [rawCandidate, process.env.APP_URL];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim();
+    if (!trimmed || /[\r\n]/.test(trimmed)) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return `${parsed.origin}/`;
+      }
+    } catch {
+      // ignora URL malformada
+    }
+  }
+  return undefined;
+}
+
+function sanitizeErrorCode(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  // Mantém apenas identificadores de código curtos sem vazar URLs, chaves ou tokens
+  const firstToken = trimmed.split(/[\s:]+/)[0] ?? '';
+  if (/^[A-Z0-9_]{3,64}$/.test(firstToken)) {
+    return firstToken;
+  }
+  if (/^[A-Za-z0-9_.-]{3,64}$/.test(trimmed)) {
+    return trimmed.toUpperCase();
+  }
+  return null;
+}
+
+function extractIdentityToolkitErrorCode(payload: unknown): string | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return null;
+  }
+  const errObj = (payload as { error?: unknown }).error;
+  if (!errObj || typeof errObj !== 'object' || Array.isArray(errObj)) {
+    return null;
+  }
+  const typedErr = errObj as {
+    message?: unknown;
+    errors?: Array<{ message?: unknown; reason?: unknown }>;
+    details?: Array<{ reason?: unknown }>;
+  };
+
+  if (Array.isArray(typedErr.details)) {
+    for (const detail of typedErr.details) {
+      const code = sanitizeErrorCode(detail?.reason);
+      if (code) return code;
+    }
+  }
+
+  const msgCode = sanitizeErrorCode(typedErr.message);
+  if (msgCode) return msgCode;
+
+  if (Array.isArray(typedErr.errors)) {
+    for (const entry of typedErr.errors) {
+      const code = sanitizeErrorCode(entry?.message) ?? sanitizeErrorCode(entry?.reason);
+      if (code) return code;
+    }
+  }
+
+  return null;
+}
+
 interface ResolvedVerificationKey {
   readonly keyMaterial: string;
   readonly validFromMs: number | null;
@@ -154,6 +231,9 @@ export class FirebaseIdTokenVerifier {
   public readonly clockSkewSeconds: number;
   public readonly expClockSkewSeconds: number;
   public readonly revocationPolicy: FirebaseRevocationPolicy;
+  private readonly firebaseWebApiKey: string;
+  private readonly hasExplicitGoogleAuth: boolean;
+  private readonly fetchImpl: typeof fetch;
   private readonly requestTimeoutMs: number;
   private readonly nowEpochSecondsProvider: () => number;
   private readonly customCertificatesProvider?: FirebaseCertificatesProvider;
@@ -198,8 +278,17 @@ export class FirebaseIdTokenVerifier {
       );
     }
 
+    const resolvedApiKey =
+      options.firebaseWebApiKey?.trim() ||
+      process.env.FIREBASE_WEB_API_KEY?.trim() ||
+      process.env.VITE_FIREBASE_API_KEY?.trim() ||
+      (typeof firebaseConfig.apiKey === 'string' ? firebaseConfig.apiKey.trim() : '');
+
     this.expectedProjectId = configuredProject;
     this.expectedIssuer = `https://securetoken.google.com/${configuredProject}`;
+    this.firebaseWebApiKey = resolvedApiKey;
+    this.hasExplicitGoogleAuth = options.googleAuth !== undefined;
+    this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.clockSkewSeconds = clockSkew;
     this.expClockSkewSeconds = expClockSkew;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 5000;
@@ -289,7 +378,7 @@ export class FirebaseIdTokenVerifier {
         return await this.customCertificatesProvider();
       }
 
-      const response = await fetch(GOOGLE_FIREBASE_X509_CERTS_URL, {
+      const response = await this.fetchImpl(GOOGLE_FIREBASE_X509_CERTS_URL, {
         method: 'GET',
         headers: { Accept: 'application/json' },
         signal: controller.signal,
@@ -414,35 +503,102 @@ export class FirebaseIdTokenVerifier {
   }
 
   private async checkIdentityToolkitRevocation(
-    claims: VerifiedFirebaseIdClaims
+    claims: VerifiedFirebaseIdClaims,
+    rawIdToken: string,
+    requestReferer?: string
   ): Promise<{ readonly revoked: boolean; readonly reason?: string }> {
-    try {
-      const client = await this.googleAuth.getClient();
-      const tokenResp = await client.getAccessToken();
-      const accessToken = typeof tokenResp === 'string' ? tokenResp : tokenResp?.token;
-      if (!accessToken) {
-        throw new Error('Credenciais administrativas GCP/IdentityToolkit ausentes.');
-      }
+    const useWebApiKeyLookup =
+      !this.hasExplicitGoogleAuth &&
+      this.firebaseWebApiKey.length > 0 &&
+      rawIdToken.length > 0;
+    const sanitizedReferer = sanitizeOutboundReferer(requestReferer);
 
-      const url = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
-        this.expectedProjectId
-      )}/accounts:lookup`;
+    try {
+      let url: string;
+      let headers: Record<string, string>;
+      let body: string;
+
+      if (useWebApiKeyLookup) {
+        url = `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
+          this.firebaseWebApiKey
+        )}`;
+        headers = {
+          'Content-Type': 'application/json',
+          ...(sanitizedReferer ? { Referer: sanitizedReferer } : {}),
+        };
+        body = JSON.stringify({ idToken: rawIdToken });
+      } else {
+        const client = await this.googleAuth.getClient();
+        const tokenResp = await client.getAccessToken();
+        const accessToken = typeof tokenResp === 'string' ? tokenResp : tokenResp?.token;
+        if (!accessToken) {
+          throw new Error('Credenciais administrativas GCP/IdentityToolkit ausentes.');
+        }
+        url = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(
+          this.expectedProjectId
+        )}/accounts:lookup`;
+        headers = {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        };
+        body = JSON.stringify({ localId: [claims.uid] });
+      }
 
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
       try {
-        const res = await fetch(url, {
+        const res = await this.fetchImpl(url, {
           method: 'POST',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({ localId: [claims.uid] }),
+          headers,
+          body,
           signal: controller.signal,
         });
         if (!res.ok) {
-          throw new Error(`IdentityToolkit HTTP ${res.status}`);
+          const errorPayload = await res.json().catch(() => null);
+          const errorCode = extractIdentityToolkitErrorCode(errorPayload);
+
+          if (errorCode && REVOKED_IDENTITY_TOOLKIT_ERROR_CODES.has(errorCode)) {
+            const reasonByCode: Record<string, string> = {
+              USER_DISABLED: 'Conta Firebase desativada.',
+              USER_NOT_FOUND: 'Conta Firebase não encontrada ou removida.',
+              TOKEN_EXPIRED: 'Firebase ID Token expirado segundo o IdentityToolkit.',
+              CREDENTIAL_TOO_OLD_LOGIN_AGAIN:
+                'Credencial Firebase antiga; faça login novamente.',
+              INVALID_ID_TOKEN:
+                'Firebase ID Token inválido ou revogado segundo o IdentityToolkit.',
+            };
+            return {
+              revoked: true,
+              reason: reasonByCode[errorCode] ?? 'Firebase ID Token revogado.',
+            };
+          }
+
+          console.warn(
+            JSON.stringify({
+              event: 'firebase_revocation_check_failed',
+              mode: useWebApiKeyLookup ? 'web_api_key_id_token' : 'gcp_admin_oauth',
+              httpStatus: res.status,
+              errorCode: errorCode ?? 'UNKNOWN',
+              projectId: this.expectedProjectId,
+              refererOrigin: sanitizedReferer ?? null,
+            })
+          );
+
+          if (errorCode === 'API_KEY_HTTP_REFERRER_BLOCKED') {
+            throw new Error(
+              `IdentityToolkit HTTP ${res.status} (API_KEY_HTTP_REFERRER_BLOCKED) — autorize o domínio publicado nas restrições de referenciador HTTP da chave Web do Firebase ou configure FIREBASE_WEB_API_KEY`
+            );
+          }
+          if (errorCode === 'API_KEY_INVALID') {
+            throw new Error(
+              `IdentityToolkit HTTP ${res.status} (API_KEY_INVALID) — verifique FIREBASE_WEB_API_KEY / VITE_FIREBASE_API_KEY ou o campo apiKey em firebase-applet-config.json`
+            );
+          }
+          throw new Error(
+            `IdentityToolkit HTTP ${res.status}${errorCode ? ` (${errorCode})` : ''}`
+          );
         }
+
         const data = (await res.json()) as {
           users?: Array<{
             localId?: string;
@@ -486,6 +642,7 @@ export class FirebaseIdTokenVerifier {
     options?: {
       readonly checkRevoked?: boolean;
       readonly operationType?: FirebaseVerificationOperation;
+      readonly requestReferer?: string;
     }
   ): Promise<VerifiedFirebaseIdClaims> {
     if (typeof rawIdToken !== 'string' || rawIdToken.trim().length === 0) {
@@ -641,7 +798,7 @@ export class FirebaseIdTokenVerifier {
     if (shouldCheckRevoked) {
       const revRes = this.customRevocationChecker
         ? await this.customRevocationChecker(baseClaims)
-        : await this.checkIdentityToolkitRevocation(baseClaims);
+        : await this.checkIdentityToolkitRevocation(baseClaims, token, options?.requestReferer);
       if (revRes?.revoked) {
         throw new Error(
           `AUTH_TOKEN_REVOKED: ${revRes.reason ?? 'Firebase ID Token revogado.'}`

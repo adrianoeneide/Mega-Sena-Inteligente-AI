@@ -70,6 +70,34 @@ export default function App() {
   const [authResolved, setAuthResolved] = useState<boolean>(false);
   const [authBusy, setAuthBusy] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [degradedReadinessMessage, setDegradedReadinessMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/health/readiness')
+      .then(async (res) => {
+        if (!active) return;
+        if (res.ok) {
+          setDegradedReadinessMessage(null);
+          return;
+        }
+        const data = (await res.json().catch(() => null)) as {
+          readonly status?: string;
+          readonly degradedReason?: string;
+        } | null;
+        if (res.status === 503 || data?.status === 'DEGRADED') {
+          setDegradedReadinessMessage(
+            'Modo de leitura ativo: o histórico oficial (#1 a #3080) e as estatísticas estão disponíveis. Recursos autenticados (Gerar Jogos, Meus Jogos, IA Explicativa e Backtesting) exigem a configuração do segredo COMBINATORIAL_AUTH_HMAC_SECRET no ambiente de publicação.'
+          );
+        }
+      })
+      .catch(() => {
+        // Falhas transitórias de rede são tratadas pelos estados específicos de cada tela.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     let previousUid: string | null = null;
@@ -386,6 +414,27 @@ export default function App() {
 
       {/* Indicador Offline Não Bloqueante (Fase 8 PWA) */}
       <OfflineBanner />
+
+      {/* Aviso Claro de Modo Degradado quando /api/health/readiness retorna indisponível */}
+      {degradedReadinessMessage && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="max-w-6xl w-full mx-auto px-3.5 sm:px-6 pt-3"
+        >
+          <div className="rounded-xl border border-amber-500/40 bg-amber-50 dark:bg-amber-950/60 px-4 py-3 text-xs sm:text-sm text-amber-950 dark:text-amber-100 flex items-start justify-between gap-3">
+            <span>{degradedReadinessMessage}</span>
+            <button
+              type="button"
+              onClick={() => setDegradedReadinessMessage(null)}
+              aria-label="Ocultar aviso de modo degradado"
+              className="min-h-[36px] px-2.5 rounded-lg bg-amber-200/70 dark:bg-amber-900/70 hover:bg-amber-300/80 dark:hover:bg-amber-800/80 text-xs font-semibold shrink-0 cursor-pointer"
+            >
+              Entendi
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Área Principal Responsiva */}
       <main id="main-content" className="flex-1 max-w-6xl w-full mx-auto px-3.5 sm:px-6 pt-5 sm:pt-6 pb-8">
