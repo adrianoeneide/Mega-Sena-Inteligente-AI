@@ -1,0 +1,65 @@
+name: CI — Mega Sena Inteligente AI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Verificar tipagem TypeScript
+        run: npm run lint
+
+      - name: Verificar ESLint
+        run: npx eslint .
+
+      - name: Executar suíte de testes Vitest
+        env:
+          COMBINATORIAL_AUTH_HMAC_SECRET: ci_test_only_high_entropy_secret_key_32chars_minimum_ok
+        run: npx vitest run
+
+      - name: Gerar build de produção (Vite + ESM Bundle)
+        run: npm run build
+
+      - name: Verificar integridade dos 10 artefatos congelados (SHA-256)
+        run: |
+          node -e '
+            const crypto = require("node:crypto");
+            const fs = require("node:fs");
+            const expected = {
+              "data/official_caixa_contests_cache.json": "f675e7dfd7e219fd6dff9ca91a9270b737716cbcfbdbbbcfe082b6541789060a",
+              "data/official_caixa_contests_cache.backup.json": "f675e7dfd7e219fd6dff9ca91a9270b737716cbcfbdbbbcfe082b6541789060a",
+              "src/domain/statistics/StatisticalEngine.ts": "f3472360a658af669ab448483f57e848b9e335d3053b1be12f0247c0310e8028",
+              "src/domain/statistics/StatisticalClassifier.ts": "8bc790dbd220ad954b02c1daf5906507be47fb735954e7879064462c3250c994",
+              "src/domain/combinatorial/CombinatorialGameEngine.ts": "9274a6fe31153d326f12bccad997537a1279c75d02efe5cc6d3bc431b83c3398",
+              "firestore.rules": "a128a1b03a3850f9ad949425664d0be7984a8bebcc61c8d2dababffeb6560d8d",
+              "firebase.json": "31ff3407b35f62d2abd8b1829a76803e93745f03a33181326b3356e310ce2691",
+              "scripts/packageProductionArtifact.mjs": "3a1f9ccc56c60fda1f9503b867367beeb46491f322dd8db5e557760124653e2f",
+              "src/phase3_1_3.test.ts": "a65541acf631c28a491e183d53f1f610fdc827006cb0cfc6bda3ef1dc9e502ab",
+              "package.json": "b98c72229624750e1d36e1dccd3706b58f7ea5796e66110ad99949d3cdc4538d"
+            };
+            for (const [file, hash] of Object.entries(expected)) {
+              const actual = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+              if (actual !== hash) {
+                console.error("HASH MISMATCH:", file, actual, "!==", hash);
+                process.exit(1);
+              }
+            }
+            console.log("10/10 artefatos congelados íntegros.");
+          '
