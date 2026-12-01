@@ -2,6 +2,7 @@ import type { Express, NextFunction, Request, Response } from 'express';
 import express from 'express';
 import fs from 'node:fs';
 import https from 'node:https';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -44,6 +45,7 @@ import {
   PersistentOfficialHistoryStore,
   ServerHmacKeyManager,
   StatisticalSnapshotRepository,
+  buildVerifiedManualOfficialContest,
   redactSensitiveStrings,
 } from './src/data/importers/runtimeBridge.mjs';
 
@@ -790,6 +792,155 @@ export function createLotteryExpressApp(
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro interno durante sincronização CAIXA.';
       res.status(500).json({
+        error: redactSensitiveStrings(msg),
+      });
+    }
+  });
+
+  // Contingência determinística: registro autenticado de concurso oficial verificado quando
+  // todas as fontes externas estiverem bloqueadas pela rede do servidor.
+  const registerContestTimestamps: number[] = [];
+  app.post('/api/lottery/register-official-contest', async (req: Request, res: Response) => {
+    const hasQueryKeys = req.query && Object.keys(req.query).length > 0;
+    if (hasQueryKeys) {
+      res.status(400).json({
+        error: 'Parâmetros de query não são permitidos nesta rota.',
+      });
+      return;
+    }
+
+    const nowMs = Date.now();
+    while (
+      registerContestTimestamps.length > 0 &&
+      nowMs - registerContestTimestamps[0] > rateLimitWindowMs
+    ) {
+      registerContestTimestamps.shift();
+    }
+    if (registerContestTimestamps.length >= maxSyncPerWindow) {
+      res.setHeader('Retry-After', String(Math.ceil(rateLimitWindowMs / 1000)));
+      res.status(429).json({
+        error: 'Muitas tentativas de registro de concurso. Aguarde alguns instantes.',
+      });
+      return;
+    }
+    registerContestTimestamps.push(nowMs);
+
+    if (caixaSyncService.isSyncRunning() || historyStore.isSyncCurrentlyRunning()) {
+      res.status(409).json({
+        error: 'Uma sincronização oficial já está em andamento. Aguarde a conclusão.',
+      });
+      return;
+    }
+
+    let authenticatedUserId: string;
+    try {
+      const identity = await CombinatorialAuthGuard.authenticateRequest(
+        req.headers as Record<string, string | string[] | undefined>,
+        syncSecurityOptions.combinatorialTokenVerifier
+          ? { customVerifier: syncSecurityOptions.combinatorialTokenVerifier }
+          : { firebaseIdTokenVerifier }
+      );
+      authenticatedUserId = identity.userId;
+    } catch (authErr) {
+      const authMsg =
+        authErr instanceof Error ? authErr.message : 'AUTH_INVALID_TOKEN: Sessão inválida.';
+      const status =
+        authMsg.startsWith('SECURITY_USER_ID_SPOOFING_DETECTED:') ||
+        authMsg.startsWith('AUTH_POLICY_VIOLATION:')
+          ? 403
+          : authMsg.startsWith('AUTH_FIREBASE_UNAVAILABLE:')
+          ? 503
+          : 401;
+      res.status(status).json({
+        error: redactSensitiveStrings(authMsg),
+      });
+      return;
+    }
+
+    const rawBody = req.body;
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      res.status(400).json({
+        error: 'Payload JSON inválido. Informe contestNumber, drawDate e drawnNumbers.',
+      });
+      return;
+    }
+
+    const bodyRecord = rawBody as Record<string, unknown>;
+    const allowedKeys = new Set(['contestNumber', 'drawDate', 'drawnNumbers']);
+    const unknownKeys = Object.keys(bodyRecord).filter((k) => !allowedKeys.has(k));
+    if (unknownKeys.length > 0) {
+      res.status(400).json({
+        error: `Campos não permitidos no payload: ${unknownKeys.join(', ')}.`,
+      });
+      return;
+    }
+
+    const parsedContestNum =
+      typeof bodyRecord.contestNumber === 'number'
+        ? bodyRecord.contestNumber
+        : typeof bodyRecord.contestNumber === 'string' && /^\d+$/.test(bodyRecord.contestNumber.trim())
+        ? Number.parseInt(bodyRecord.contestNumber.trim(), 10)
+        : NaN;
+
+    const rawDrawDate = typeof bodyRecord.drawDate === 'string' ? bodyRecord.drawDate.trim() : '';
+    const rawNumbers = Array.isArray(bodyRecord.drawnNumbers)
+      ? (bodyRecord.drawnNumbers as (number | string)[])
+      : [];
+
+    const nowUtc = new Date().toISOString();
+    const built = buildVerifiedManualOfficialContest({
+      contestNumber: parsedContestNum,
+      drawDate: rawDrawDate,
+      drawnNumbers: rawNumbers,
+      registeredByUserId: authenticatedUserId,
+      registeredAtIso: nowUtc,
+    });
+
+    if (!built.ok) {
+      res.status(400).json({
+        error: built.errors.join(' '),
+      });
+      return;
+    }
+
+    try {
+      const registered = historyStore.registerVerifiedOfficialContest(built.contest, {
+        verifiedAtUtc: nowUtc,
+        registeredByUserId: authenticatedUserId,
+      });
+      statisticalSnapshotRepo.invalidateAllSnapshots();
+      caixaSyncService.notifyManualOfficialContestRegistered(registered.contest, nowUtc);
+      const summaryData = historyStore.getSummaryResponse();
+
+      res.status(201).json({
+        registeredContest: registered.contest,
+        message: `Concurso oficial #${registered.contest.contestNumber} (${registered.contest.drawDate}) incorporado à base ativa com validação estrita e hash SHA-256.`,
+        caixaSyncStatus: caixaSyncService.getStatusSnapshot(),
+        summary: summaryData.summary,
+        latestContest: summaryData.latestContest,
+        validatedContestsCount: summaryData.validatedContestsCount,
+        lastContestNumber: summaryData.lastContestNumber,
+        lastDrawDate: summaryData.lastDrawDate,
+        integrityStatus: summaryData.integrityStatus,
+        localIntegrityStatus: summaryData.localIntegrityStatus,
+        caixaUpdateStatus: summaryData.caixaUpdateStatus,
+        lastSourceVerificationAt: summaryData.lastSourceVerificationAt,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao registrar concurso oficial.';
+      if (msg.startsWith('CONTEST_ALREADY_EXISTS:')) {
+        res.status(409).json({
+          error: redactSensitiveStrings(msg.replace('CONTEST_ALREADY_EXISTS: ', '')),
+        });
+        return;
+      }
+      if (msg.startsWith('CONCURRENT_SYNC_IN_PROGRESS:')) {
+        res.status(409).json({
+          error: redactSensitiveStrings(msg.replace('CONCURRENT_SYNC_IN_PROGRESS: ', '')),
+        });
+        return;
+      }
+      res.status(400).json({
         error: redactSensitiveStrings(msg),
       });
     }
@@ -1917,6 +2068,7 @@ export function createDegradedPublicExpressApp(
 
   app.all('/api/lottery/sync', respondDegradedFailClosed);
   app.all('/api/lottery/sync-caixa', respondDegradedFailClosed);
+  app.all('/api/lottery/register-official-contest', respondDegradedFailClosed);
   app.use('/api/combinatorial', respondDegradedFailClosed);
   app.use('/api/ai', respondDegradedFailClosed);
   app.use('/api/backtesting', respondDegradedFailClosed);
@@ -1924,13 +2076,38 @@ export function createDegradedPublicExpressApp(
   return { app, historyStore, caixaSyncService: degradedCaixaSyncService };
 }
 
+function resolveWritableRuntimeOverlayPath(): string {
+  const basePrimaryPath = PersistentOfficialHistoryStore.resolveDefaultPrimaryFilePath();
+  const preferredPath = path.join(
+    path.dirname(basePrimaryPath),
+    'official_caixa_runtime_overlay.json'
+  );
+  try {
+    fs.accessSync(path.dirname(preferredPath), fs.constants.W_OK);
+    return preferredPath;
+  } catch {
+    return path.join(os.tmpdir(), 'megasena_official_caixa_runtime_overlay.json');
+  }
+}
+
 async function startServer() {
   let app: Express;
   let historyStore: PersistentOfficialHistoryStoreType;
   let caixaSyncService: CaixaOfficialSyncServiceType;
 
+  const isUnderTestRunner =
+    Boolean(process.env.VITEST_WORKER_ID) ||
+    Boolean(process.env.VITEST_POOL_ID) ||
+    process.env.DISABLE_STARTUP_CAIXA_SYNC === 'true';
+
+  const runtimeStore = isUnderTestRunner
+    ? undefined
+    : new PersistentOfficialHistoryStore({
+        runtimeOverlayFilePath: resolveWritableRuntimeOverlayPath(),
+      });
+
   try {
-    const initialized = createLotteryExpressApp();
+    const initialized = createLotteryExpressApp(runtimeStore);
     app = initialized.app;
     historyStore = initialized.historyStore;
     caixaSyncService = initialized.caixaSyncService;
@@ -1948,7 +2125,7 @@ async function startServer() {
     console.warn(
       `[Server] Iniciando em modo degradado seguro (${reasonCode}): frontend estático, histórico oficial e estatísticas ativos; rotas autenticadas permanecem bloqueadas (HTTP 503) até configurar COMBINATORIAL_AUTH_HMAC_SECRET.`
     );
-    const degraded = createDegradedPublicExpressApp(reasonCode);
+    const degraded = createDegradedPublicExpressApp(reasonCode, runtimeStore);
     app = degraded.app;
     historyStore = degraded.historyStore;
     caixaSyncService = degraded.caixaSyncService;
@@ -1993,12 +2170,13 @@ async function startServer() {
     console.log(`[Server] Mega Sena Inteligente AI running on http://0.0.0.0:${PORT}`);
 
     // Sincronização incremental automática não bloqueante no arranque (do mais recente para o mais antigo)
-    if (process.env.DISABLE_STARTUP_CAIXA_SYNC !== 'true') {
+    if (!isUnderTestRunner) {
       void caixaSyncService.syncLatestToLocalMax().then((res) => {
         console.log(
           JSON.stringify({
             event: 'startup_caixa_official_sync',
             status: res.status,
+            sourceProvider: res.sourceProvider,
             usedFallbackCache: res.usedFallbackCache,
             previousLastContestNumber: res.previousLastContestNumber,
             currentLastContestNumber: res.currentLastContestNumber,

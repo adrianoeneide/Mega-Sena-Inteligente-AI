@@ -54,4 +54,7 @@ export const ProductionReadinessAuditor = loaded.ProductionReadinessAuditor;
 export const FROZEN_ARTIFACT_SHA256_MANIFEST = loaded.FROZEN_ARTIFACT_SHA256_MANIFEST;
 export const CaixaOfficialSyncService = loaded.CaixaOfficialSyncService;
 export const OFFICIAL_CAIXA_MEGASENA_API_URL = loaded.OFFICIAL_CAIXA_MEGASENA_API_URL;
+export const SECONDARY_LOTERIASCAIXA_API_URL = loaded.SECONDARY_LOTERIASCAIXA_API_URL;
+export const TERTIARY_GUIDI_API_URL = loaded.TERTIARY_GUIDI_API_URL;
 export const validateCaixaContestPayload = loaded.validateCaixaContestPayload;
+export const buildVerifiedManualOfficialContest = loaded.buildVerifiedManualOfficialContest;

@@ -9,7 +9,7 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { PlusCircle, RefreshCw } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { HistoricalSyncState, INITIAL_PRODUCT_CONFIG } from './core/AppConfig';
 import {
@@ -26,6 +26,7 @@ import {
   DashboardCard,
 } from './presentation/components/ReusableComponents';
 import { OfflineBanner } from './presentation/components/PwaControls';
+import { RegisterOfficialContestModal } from './presentation/components/RegisterOfficialContestModal';
 import { ArchitectureDocsModal } from './presentation/screens/ArchitectureDocsModal';
 import {
   DashboardScreen,
@@ -73,6 +74,7 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [degradedReadinessMessage, setDegradedReadinessMessage] = useState<string | null>(null);
   const [isSyncingCaixa, setIsSyncingCaixa] = useState<boolean>(false);
+  const [isRegisterContestModalOpen, setIsRegisterContestModalOpen] = useState<boolean>(false);
   const [historyRevision, setHistoryRevision] = useState<number>(0);
   const [caixaSyncFeedback, setCaixaSyncFeedback] = useState<{
     readonly text: string;
@@ -454,6 +456,65 @@ export default function App() {
 
   const handleTriggerIncrementalSync = handleSyncCaixaOnDemand;
 
+  const handleManualOfficialContestRegistered = useCallback(
+    async (successMessage: string) => {
+      const [summaryRes, recRes] = await Promise.all([
+        fetch('/api/lottery/summary', { cache: 'no-store' }),
+        fetch('/api/lottery/reconciliation', { cache: 'no-store' }),
+      ]);
+      if (summaryRes.ok && recRes.ok) {
+        const summaryData = await summaryRes.json();
+        const updatedSummary: SystemLotteryDataConfig | null =
+          summaryData?.summary ?? phase3State.summary;
+        const updatedLatest: Contest | null =
+          summaryData?.latestContest ?? phase3State.latestValidatedContest;
+        const isComplete = Boolean(summaryData?.isCompleteHistory);
+
+        setPhase3State((prev) => ({
+          ...prev,
+          visualState:
+            (updatedSummary?.totalValidatedContests ?? 0) === 0
+              ? Phase3HistoryVisualState.NOT_IMPORTED
+              : !isComplete
+              ? Phase3HistoryVisualState.INCOMPLETE
+              : Phase3HistoryVisualState.AVAILABLE,
+          summary: updatedSummary,
+          latestValidatedContest: updatedLatest,
+          lastSyncFeedbackMessage: successMessage,
+          errorMessage: null,
+          isCompleteHistory: isComplete,
+          integrityStatus: summaryData?.integrityStatus ?? 'HEALTHY_COMPLETE',
+        }));
+      }
+
+      setCaixaSyncFeedback({
+        text: successMessage,
+        isFallback: false,
+      });
+
+      await fetchPaginatedPage({
+        direction: phase3State.sortDirection,
+        page: 1,
+        pageSize: phase3State.currentPageResult.pageSize,
+        searchContestNumberInput: phase3State.searchContestNumberInput,
+        filterStartDateIso: phase3State.filterStartDateIso,
+        filterEndDateIso: phase3State.filterEndDateIso,
+      });
+
+      setHistoryRevision((rev) => rev + 1);
+    },
+    [
+      fetchPaginatedPage,
+      phase3State.summary,
+      phase3State.latestValidatedContest,
+      phase3State.sortDirection,
+      phase3State.currentPageResult.pageSize,
+      phase3State.searchContestNumberInput,
+      phase3State.filterStartDateIso,
+      phase3State.filterEndDateIso,
+    ]
+  );
+
   const handlePortfolioUpdated = useCallback(
     (summary: {
       readonly budgetCents: number;
@@ -524,41 +585,68 @@ export default function App() {
               </span>
             </div>
 
-            <button
-              type="button"
-              disabled={isSyncingCaixa}
-              onClick={() => void handleSyncCaixaOnDemand()}
-              aria-label="Sincronizar resultados oficiais da Caixa do mais recente para o mais antigo"
-              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white dark:bg-[#14201B] hover:bg-emerald-50 dark:hover:bg-emerald-950/70 border border-slate-200 dark:border-emerald-800/60 text-slate-700 dark:text-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 cursor-pointer shrink-0"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 ${
-                  isSyncingCaixa ? 'animate-spin' : ''
-                }`}
-                aria-hidden="true"
-              />
-              <span>{isSyncingCaixa ? 'Sincronizando...' : 'Sincronizar Caixa'}</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={isSyncingCaixa}
+                onClick={() => void handleSyncCaixaOnDemand()}
+                aria-label="Sincronizar resultados oficiais da Caixa do mais recente para o mais antigo"
+                className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white dark:bg-[#14201B] hover:bg-emerald-50 dark:hover:bg-emerald-950/70 border border-slate-200 dark:border-emerald-800/60 text-slate-700 dark:text-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 cursor-pointer shrink-0"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 ${
+                    isSyncingCaixa ? 'animate-spin' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>{isSyncingCaixa ? 'Sincronizando...' : 'Sincronizar Caixa'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsRegisterContestModalOpen(true)}
+                aria-label="Registrar concurso oficial verificado por contingência"
+                className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#14201B] hover:bg-emerald-50 dark:hover:bg-emerald-950/70 border border-slate-200 dark:border-emerald-800/60 text-slate-700 dark:text-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+              >
+                <PlusCircle
+                  className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0"
+                  aria-hidden="true"
+                />
+                <span className="hidden sm:inline">Registrar Concurso Oficial</span>
+                <span className="sm:hidden">Registrar</span>
+              </button>
+            </div>
           </div>
           {caixaSyncFeedback && (
             <div
               role="status"
               aria-live="polite"
-              className={`max-w-6xl mx-auto px-3.5 sm:px-6 pb-2 flex items-center justify-between gap-2 text-[11px] ${
+              className={`max-w-6xl mx-auto px-3.5 sm:px-6 pb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] ${
                 caixaSyncFeedback.isFallback
                   ? 'text-amber-700 dark:text-amber-300'
                   : 'text-emerald-700 dark:text-emerald-300'
               }`}
             >
               <span>{caixaSyncFeedback.text}</span>
-              <button
-                type="button"
-                onClick={() => setCaixaSyncFeedback(null)}
-                aria-label="Fechar aviso de sincronização"
-                className="underline hover:opacity-80 cursor-pointer shrink-0"
-              >
-                Ocultar
-              </button>
+              <div className="flex items-center gap-3 shrink-0">
+                {caixaSyncFeedback.isFallback && (
+                  <button
+                    type="button"
+                    onClick={() => setIsRegisterContestModalOpen(true)}
+                    className="font-semibold underline hover:opacity-80 cursor-pointer"
+                  >
+                    Registrar Concurso Oficial Verificado
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setCaixaSyncFeedback(null)}
+                  aria-label="Fechar aviso de sincronização"
+                  className="underline hover:opacity-80 cursor-pointer shrink-0"
+                >
+                  Ocultar
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -966,6 +1054,21 @@ export default function App() {
       <ContestAuditDetailModal
         contest={phase3State.selectedContestDetail}
         onClose={() => setPhase3State((prev) => ({ ...prev, selectedContestDetail: null }))}
+      />
+
+      {/* Modal de Contingência Determinística: Registrar Concurso Oficial Verificado */}
+      <RegisterOfficialContestModal
+        isOpen={isRegisterContestModalOpen}
+        onClose={() => setIsRegisterContestModalOpen(false)}
+        suggestedNextContestNumber={
+          (phase3State.latestValidatedContest?.contestNumber ??
+            phase3State.summary?.lastValidatedContestNumber ??
+            3080) + 1
+        }
+        firebaseUserUid={firebaseUser?.uid ?? null}
+        authBusy={authBusy}
+        onSignInClick={() => void handleFirebaseGoogleSignIn()}
+        onRegistered={handleManualOfficialContestRegistered}
       />
 
       {/* Modal de Documentação Arquitetural e Código Kotlin */}

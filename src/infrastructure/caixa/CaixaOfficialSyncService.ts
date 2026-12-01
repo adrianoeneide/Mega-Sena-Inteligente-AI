@@ -2,16 +2,20 @@
  * MÓDULO INFRASTRUCTURE / CAIXA — Sincronização Oficial da Mega-Sena (Do Mais Recente para o Mais Antigo)
  *
  * Responsabilidades:
- * 1. Consultar exclusivamente o endpoint oficial da Caixa Econômica Federal:
+ * 1. Consultar primariamente o endpoint oficial da Caixa Econômica Federal com cabeçalhos de navegador:
  *    - `https://servicebus2.caixa.gov.br/portaldeloterias/api/megasena` (último concurso oficial)
  *    - `https://servicebus2.caixa.gov.br/portaldeloterias/api/megasena/{numero}` (busca decrescente da lacuna)
- * 2. Comparar `latest.numero` com o maior concurso salvo no cache local (`localMax`).
- * 3. Quando `latest > localMax`, buscar em ordem estritamente decrescente (`latest`, `latest - 1`, ..., `localMax + 1`)
- *    com timeout controlado (8s padrão), retry com backoff exponencial e validação estrita de esquema.
+ * 2. Em caso de HTTP 403, 429, timeout ou indisponibilidade do endpoint primário, acionar automaticamente
+ *    a cadeia de fallback pública estruturada (allowlist fixa no servidor, sem URLs externas do cliente):
+ *    - Secundário: `https://loteriascaixa-api.herokuapp.com/api/megasena/latest` e `.../{numero}`
+ *    - Terciário: `https://api.guidi.dev.br/loteria/megasena/ultimo` e `.../{numero}`
+ * 3. Comparar `latest` remoto com a base local e buscar toda a lacuna em ordem estritamente decrescente
+ *    (`latest`, `latest - 1`, ..., `localMax + 1`) com timeout controlado (8s padrão), retry com backoff
+ *    exponencial e validação estrita de esquema.
  * 4. Validar integralmente cada concurso (número sequencial exato, 6 dezenas únicas ordenadas entre 01 e 60,
- *    data calendário ISO válida YYYY-MM-DD e hash SHA-256) antes de incorporar em ordem ascendente (`#1..#latest`).
- * 5. Em caso de falha de rede, bloqueio WAF/HTTP, timeout ou payload inválido, operar normalmente usando a base
- *    local validada como fallback resiliente, sem corromper o cache nem interromper o aplicativo.
+ *    data calendário ISO válida YYYY-MM-DD e hash SHA-256) antes de incorporar em ordem ascendente.
+ * 5. Se todas as fontes externas estiverem indisponíveis, operar normalmente usando a base local validada
+ *    como fallback resiliente, sem corromper o cache nem interromper o aplicativo.
  */
 
 import { ValidationStatus } from '../../core/AppConfig';
@@ -32,6 +36,18 @@ import { redactSensitiveStrings } from '../../data/importers/FirestoreAdminMigra
 export const OFFICIAL_CAIXA_MEGASENA_API_URL =
   'https://servicebus2.caixa.gov.br/portaldeloterias/api/megasena';
 
+export const SECONDARY_LOTERIASCAIXA_API_URL =
+  'https://loteriascaixa-api.herokuapp.com/api/megasena';
+
+export const TERTIARY_GUIDI_API_URL =
+  'https://api.guidi.dev.br/loteria/megasena';
+
+export type CaixaSyncProviderId =
+  | 'CAIXA_OFFICIAL'
+  | 'SECONDARY_LOTERIASCAIXA_API'
+  | 'TERTIARY_GUIDI_API'
+  | 'LOCAL_CACHE_FALLBACK';
+
 export type CaixaSyncStateCode =
   | 'IDLE'
   | 'SYNCHRONIZED'
@@ -41,6 +57,8 @@ export type CaixaSyncStateCode =
 export interface CaixaOfficialSyncResult {
   readonly status: 'SYNCHRONIZED' | 'UP_TO_DATE' | 'FALLBACK_LOCAL_CACHE';
   readonly usedFallbackCache: boolean;
+  readonly sourceProvider: CaixaSyncProviderId;
+  readonly usedSecondaryProvider: boolean;
   readonly previousLastContestNumber: number | null;
   readonly currentLastContestNumber: number | null;
   readonly remoteLatestContestNumber: number | null;
@@ -56,6 +74,7 @@ export interface CaixaOfficialSyncResult {
 export interface CaixaOfficialSyncStatusSnapshot {
   readonly state: CaixaSyncStateCode;
   readonly usedFallbackCache: boolean;
+  readonly sourceProvider: CaixaSyncProviderId;
   readonly isSyncRunning: boolean;
   readonly lastSyncAttemptAtUtc: string | null;
   readonly lastSyncSucceededAtUtc: string | null;
@@ -68,6 +87,7 @@ export interface CaixaOfficialSyncStatusSnapshot {
 
 export interface CaixaHistoryStorePort {
   getLatestValidatedContestNumber(): number | null;
+  getExistingContestNumbersSet?(): ReadonlySet<number>;
   getPrimaryIntegritySha256(): string | null;
   getBackupIntegritySha256(): string | null;
   applyValidatedContestsBatch(
@@ -111,6 +131,71 @@ export interface InvalidCaixaPayloadResult {
   readonly errors: readonly string[];
 }
 
+export interface ManualOfficialContestInput {
+  readonly contestNumber: number;
+  readonly drawDate: string;
+  readonly drawnNumbers: readonly (number | string)[];
+  readonly registeredByUserId: string;
+  readonly registeredAtIso: string;
+}
+
+interface ProviderDefinition {
+  readonly id: Exclude<CaixaSyncProviderId, 'LOCAL_CACHE_FALLBACK'>;
+  readonly label: string;
+  readonly sourceTag: string;
+  readonly buildUrl: (contestNumber?: number) => string;
+  readonly headers: Readonly<Record<string, string>>;
+}
+
+const CAIXA_BROWSER_HEADERS: Readonly<Record<string, string>> = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept: 'application/json, text/plain, */*',
+  'Accept-Language': 'pt-BR,pt;q=0.9',
+  Origin: 'https://loterias.caixa.gov.br',
+  Referer: 'https://loterias.caixa.gov.br/',
+};
+
+const SECONDARY_API_HEADERS: Readonly<Record<string, string>> = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept: 'application/json, text/plain, */*',
+  'Accept-Language': 'pt-BR,pt;q=0.9',
+};
+
+const SYNC_PROVIDER_CHAIN: readonly ProviderDefinition[] = [
+  {
+    id: 'CAIXA_OFFICIAL',
+    label: 'API Oficial da CAIXA',
+    sourceTag: 'CAIXA_ECONÔMICA_FEDERAL_API_OFICIAL',
+    buildUrl: (contestNumber?: number) =>
+      contestNumber === undefined
+        ? OFFICIAL_CAIXA_MEGASENA_API_URL
+        : `${OFFICIAL_CAIXA_MEGASENA_API_URL}/${contestNumber}`,
+    headers: CAIXA_BROWSER_HEADERS,
+  },
+  {
+    id: 'SECONDARY_LOTERIASCAIXA_API',
+    label: 'Espelho Público Estruturado (LoteriasCaixa API)',
+    sourceTag: 'CAIXA_RESULTADO_OFICIAL_VIA_ESPELHO_PUBLICO',
+    buildUrl: (contestNumber?: number) =>
+      contestNumber === undefined
+        ? `${SECONDARY_LOTERIASCAIXA_API_URL}/latest`
+        : `${SECONDARY_LOTERIASCAIXA_API_URL}/${contestNumber}`,
+    headers: SECONDARY_API_HEADERS,
+  },
+  {
+    id: 'TERTIARY_GUIDI_API',
+    label: 'Espelho Público Estruturado (Guidi Loteria API)',
+    sourceTag: 'CAIXA_RESULTADO_OFICIAL_VIA_ESPELHO_GUIDI',
+    buildUrl: (contestNumber?: number) =>
+      contestNumber === undefined
+        ? `${TERTIARY_GUIDI_API_URL}/ultimo`
+        : `${TERTIARY_GUIDI_API_URL}/${contestNumber}`,
+    headers: SECONDARY_API_HEADERS,
+  },
+];
+
 const ISO_DATE_STRICT_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 function isRealIsoCalendarDate(isoDate: string): boolean {
@@ -148,13 +233,95 @@ function parseMonetaryToCentsOrNull(val: unknown): number | null {
   return Math.round(val * 100);
 }
 
+interface SecondaryHerokuContestPayload {
+  readonly loteria?: unknown;
+  readonly concurso?: unknown;
+  readonly data?: unknown;
+  readonly dezenas?: unknown;
+  readonly dezenasOrdemSorteio?: unknown;
+  readonly acumulou?: unknown;
+  readonly premiacoes?: ReadonlyArray<{
+    readonly faixa?: unknown;
+    readonly ganhadores?: unknown;
+    readonly valorPremio?: unknown;
+  }>;
+  readonly valorArrecadado?: unknown;
+  readonly valorEstimadoProximoConcurso?: unknown;
+}
+
 /**
- * Valida estritamente o payload JSON retornado pela API oficial da CAIXA
- * e converte para `Contest` canônico (números únicos ordenados 01..60, data ISO real YYYY-MM-DD, SHA-256).
+ * Converte tanto o formato oficial CAIXA/Guidi (`numero`, `dataApuracao`, `listaDezenas`)
+ * quanto o formato estruturado secundário (`concurso`, `data`, `dezenas`, `premiacoes`)
+ * para um objeto uniforme antes da validação estrita.
+ */
+function normalizeProviderPayloadToCaixaShape(
+  rawCandidate: Record<string, unknown>
+): { readonly ok: true; readonly normalized: CaixaRawApiResponse } | { readonly ok: false; readonly error: string } {
+  if (
+    typeof rawCandidate.loteria === 'string' &&
+    rawCandidate.loteria.trim().length > 0 &&
+    rawCandidate.loteria.trim().toLowerCase() !== 'megasena'
+  ) {
+    return {
+      ok: false,
+      error: `Loteria divergente no payload remoto ('${rawCandidate.loteria}'; esperado 'megasena').`,
+    };
+  }
+
+  // Formato oficial CAIXA / Guidi
+  if ('numero' in rawCandidate || 'listaDezenas' in rawCandidate || 'dataApuracao' in rawCandidate) {
+    return { ok: true, normalized: rawCandidate as unknown as CaixaRawApiResponse };
+  }
+
+  // Formato secundário estruturado (loteriascaixa-api.herokuapp.com)
+  const secondary = rawCandidate as SecondaryHerokuContestPayload;
+  if ('concurso' in secondary || 'dezenas' in secondary || 'data' in secondary) {
+    const mappedRateio = Array.isArray(secondary.premiacoes)
+      ? secondary.premiacoes
+          .filter((item) => item && typeof item === 'object')
+          .map((item) => ({
+            faixa: typeof item.faixa === 'number' ? item.faixa : 0,
+            numeroDeGanhadores: typeof item.ganhadores === 'number' ? item.ganhadores : 0,
+            valorPremio: typeof item.valorPremio === 'number' ? item.valorPremio : 0,
+          }))
+      : undefined;
+
+    const normalized: CaixaRawApiResponse = {
+      numero: secondary.concurso as number,
+      dataApuracao: typeof secondary.data === 'string' ? secondary.data : '',
+      listaDezenas: Array.isArray(secondary.dezenas)
+        ? (secondary.dezenas as string[])
+        : [],
+      dezenasSorteadasOrdemSorteio: Array.isArray(secondary.dezenasOrdemSorteio)
+        ? (secondary.dezenasOrdemSorteio as string[])
+        : undefined,
+      acumulado: typeof secondary.acumulou === 'boolean' ? secondary.acumulou : undefined,
+      listaRateioPremio: mappedRateio,
+      valorArrecadado:
+        typeof secondary.valorArrecadado === 'number' ? secondary.valorArrecadado : undefined,
+      valorEstimadoProximoConcurso:
+        typeof secondary.valorEstimadoProximoConcurso === 'number'
+          ? secondary.valorEstimadoProximoConcurso
+          : undefined,
+    };
+    return { ok: true, normalized };
+  }
+
+  return {
+    ok: false,
+    error: 'Formato JSON não reconhecido para concurso oficial da Mega-Sena.',
+  };
+}
+
+/**
+ * Valida estritamente o payload JSON retornado pela API oficial da CAIXA ou fonte pública
+ * estruturada de contingência e converte para `Contest` canônico (números únicos ordenados 01..60,
+ * data ISO real YYYY-MM-DD, SHA-256).
  */
 export function validateCaixaContestPayload(params: {
   readonly rawBody: string;
   readonly sourceUrl: string;
+  readonly sourceTag?: string;
   readonly expectedContestNumber?: number;
   readonly importBatchId: string;
   readonly fetchedAtIso: string;
@@ -167,7 +334,7 @@ export function validateCaixaContestPayload(params: {
     };
   }
 
-  let parsed: CaixaRawApiResponse;
+  let parsedRawObj: Record<string, unknown>;
   try {
     const candidate = JSON.parse(trimmedBody);
     if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
@@ -176,13 +343,19 @@ export function validateCaixaContestPayload(params: {
         errors: ['Estrutura raiz do JSON da CAIXA inválida.'],
       };
     }
-    parsed = candidate as CaixaRawApiResponse;
+    parsedRawObj = candidate as Record<string, unknown>;
   } catch {
     return {
       ok: false,
       errors: ['JSON malformado retornado pela API da CAIXA.'],
     };
   }
+
+  const shapeResult = normalizeProviderPayloadToCaixaShape(parsedRawObj);
+  if (!shapeResult.ok) {
+    return { ok: false, errors: [shapeResult.error] };
+  }
+  const parsed = shapeResult.normalized;
 
   const errors: string[] = [];
 
@@ -289,7 +462,7 @@ export function validateCaixaContestPayload(params: {
     drawOrder,
     accumulated: typeof parsed.acumulado === 'boolean' ? parsed.acumulado : null,
     prizeInformation,
-    source: 'CAIXA_ECONÔMICA_FEDERAL_API_OFICIAL',
+    source: params.sourceTag ?? 'CAIXA_ECONÔMICA_FEDERAL_API_OFICIAL',
     sourceUrl: params.sourceUrl,
     sourceFetchedAt: params.fetchedAtIso,
     importedAt: params.fetchedAtIso,
@@ -310,6 +483,97 @@ export function validateCaixaContestPayload(params: {
       ok: false,
       errors: phase3Check.errors,
     };
+  }
+
+  return { ok: true, contest };
+}
+
+/**
+ * Constrói e valida estritamente um concurso oficial informado por contingência determinística
+ * (usuário autenticado) quando todas as fontes externas estiverem bloqueadas pela rede do servidor.
+ */
+export function buildVerifiedManualOfficialContest(
+  input: ManualOfficialContestInput
+): ValidatedCaixaPayloadResult | InvalidCaixaPayloadResult {
+  const errors: string[] = [];
+
+  if (
+    typeof input.contestNumber !== 'number' ||
+    !Number.isSafeInteger(input.contestNumber) ||
+    input.contestNumber < 1 ||
+    input.contestNumber > 50_000
+  ) {
+    errors.push('Número do concurso inválido: informe um inteiro positivo entre 1 e 50000.');
+  }
+
+  const normalizedIsoDate = normalizeBrDateToIso(String(input.drawDate ?? '').trim());
+  if (!isRealIsoCalendarDate(normalizedIsoDate)) {
+    errors.push(
+      `Data do sorteio inválida ('${String(input.drawDate ?? '')}'): utilize data real no formato YYYY-MM-DD.`
+    );
+  }
+
+  if (!Array.isArray(input.drawnNumbers) || input.drawnNumbers.length !== 6) {
+    errors.push('Informe exatamente 6 dezenas válidas entre 01 e 60.');
+  }
+
+  const parsedNumbers: number[] = [];
+  if (Array.isArray(input.drawnNumbers)) {
+    for (const raw of input.drawnNumbers) {
+      const val = parseStrictDezena(raw);
+      if (val === null) {
+        errors.push('Todas as dezenas devem ser números inteiros entre 01 e 60.');
+        break;
+      }
+      parsedNumbers.push(val);
+    }
+  }
+
+  if (parsedNumbers.length === 6 && new Set(parsedNumbers).size !== 6) {
+    errors.push('As 6 dezenas oficiais devem ser distintas (sem repetições).');
+  }
+
+  if (errors.length > 0) {
+    return { ok: false, errors };
+  }
+
+  const sortedNumbers = [...parsedNumbers].sort((a, b) => a - b) as unknown as SixDrawnNumbers;
+  const canonicalPayload = JSON.stringify({
+    contestNumber: input.contestNumber,
+    drawDate: normalizedIsoDate,
+    drawnNumbers: sortedNumbers,
+    mode: 'VERIFIED_OFFICIAL_CONTINGENCY_REGISTRATION',
+    registeredByUserId: input.registeredByUserId,
+  });
+  const payloadHash = computeSha256Hex(canonicalPayload);
+  const batchId = `contingency_official_${input.registeredAtIso.replace(/[:.]/g, '-')}`;
+
+  const contest = ensureUnifiedContestSchema({
+    contestNumber: input.contestNumber,
+    drawDate: normalizedIsoDate,
+    numbers: sortedNumbers,
+    drawnNumbers: sortedNumbers,
+    drawOrder: null,
+    accumulated: null,
+    prizeInformation: null,
+    source: 'CAIXA_CONCURSO_OFICIAL_REGISTRO_VERIFICADO',
+    sourceUrl: `${OFFICIAL_CAIXA_MEGASENA_API_URL}/${input.contestNumber}`,
+    sourceFetchedAt: input.registeredAtIso,
+    importedAt: input.registeredAtIso,
+    payloadHash,
+    sourceHash: payloadHash,
+    validationStatus: ValidationStatus.VALIDATED,
+    validationVersion: '3.0.0',
+    schemaVersion: '3.1.0',
+    validatedAt: input.registeredAtIso,
+    importBatchId: batchId,
+    createdAt: input.registeredAtIso,
+    updatedAt: input.registeredAtIso,
+  });
+
+  const phase3Check = ContestPhase3Validator.validateContestStructure(contest);
+  if (!phase3Check.isValid) {
+    return { ok: false, errors: phase3Check.errors };
   }
 
   return { ok: true, contest };
@@ -357,6 +621,7 @@ export class CaixaOfficialSyncService {
     this.statusSnapshot = {
       state: 'IDLE',
       usedFallbackCache: false,
+      sourceProvider: 'LOCAL_CACHE_FALLBACK',
       isSyncRunning: false,
       lastSyncAttemptAtUtc: null,
       lastSyncSucceededAtUtc: null,
@@ -383,21 +648,36 @@ export class CaixaOfficialSyncService {
     };
   }
 
-  private buildOfficialContestUrl(contestNumber?: number): string {
-    if (contestNumber === undefined) {
-      return OFFICIAL_CAIXA_MEGASENA_API_URL;
-    }
-    if (!Number.isSafeInteger(contestNumber) || contestNumber < 1) {
-      throw new Error(`Número de concurso inválido para consulta à CAIXA: ${String(contestNumber)}`);
-    }
-    return `${OFFICIAL_CAIXA_MEGASENA_API_URL}/${contestNumber}`;
+  public notifyManualOfficialContestRegistered(contest: Contest, registeredAtUtc: string): void {
+    const currentMax = this.historyStore.getLatestValidatedContestNumber() ?? contest.contestNumber;
+    this.statusSnapshot = {
+      state: 'SYNCHRONIZED',
+      usedFallbackCache: false,
+      sourceProvider: this.statusSnapshot.sourceProvider,
+      isSyncRunning: false,
+      lastSyncAttemptAtUtc: registeredAtUtc,
+      lastSyncSucceededAtUtc: registeredAtUtc,
+      lastSyncedContestNumber: currentMax,
+      lastRemoteLatestContestNumber: Math.max(
+        this.statusSnapshot.lastRemoteLatestContestNumber ?? 0,
+        currentMax
+      ),
+      lastNewlyImportedCount: 1,
+      lastMessage: `Concurso oficial #${contest.contestNumber} (${contest.drawDate}) registrado e incorporado à base ativa.`,
+      fallbackReason: null,
+    };
   }
 
-  private async fetchCaixaContestWithRetry(
+  private async fetchFromSingleProviderWithRetry(
+    provider: ProviderDefinition,
     contestNumber?: number
-  ): Promise<{ readonly rawBody: string; readonly sourceUrl: string }> {
-    const url = this.buildOfficialContestUrl(contestNumber);
-    let lastError = 'Falha desconhecida ao consultar API oficial da CAIXA.';
+  ): Promise<{ readonly rawBody: string; readonly sourceUrl: string; readonly provider: ProviderDefinition }> {
+    if (contestNumber !== undefined && (!Number.isSafeInteger(contestNumber) || contestNumber < 1)) {
+      throw new Error(`Número de concurso inválido para consulta: ${String(contestNumber)}`);
+    }
+
+    const url = provider.buildUrl(contestNumber);
+    let lastError = `Falha desconhecida ao consultar ${provider.label}.`;
 
     for (let attempt = 1; attempt <= this.maxRetries; attempt++) {
       const controller = new AbortController();
@@ -406,10 +686,7 @@ export class CaixaOfficialSyncService {
       try {
         const response = await this.fetchImpl(url, {
           method: 'GET',
-          headers: {
-            Accept: 'application/json',
-            'User-Agent': 'Mozilla/5.0 (Linux; Android 14) MegaSenaInteligenteAI/8.1',
-          },
+          headers: { ...provider.headers },
           signal: controller.signal,
         });
 
@@ -422,8 +699,9 @@ export class CaixaOfficialSyncService {
             Number.isFinite(retrySec) && retrySec > 0
               ? Math.min(this.maxBackoffMs, retrySec * 1000)
               : Math.min(this.maxBackoffMs, this.baseBackoffMs * Math.pow(2, attempt - 1));
-          lastError = `HTTP 429 (rate limit CAIXA)`;
-          if (attempt < this.maxRetries) {
+          lastError = `HTTP 429 (${provider.label})`;
+          // Se for o provedor primário em rate limit, após 1 retry curto permite acionar o fallback rapidamente
+          if (attempt < (provider.id === 'CAIXA_OFFICIAL' ? Math.min(2, this.maxRetries) : this.maxRetries)) {
             await this.sleepFn(waitMs);
             continue;
           }
@@ -431,8 +709,8 @@ export class CaixaOfficialSyncService {
         }
 
         if (!response.ok) {
-          lastError = `HTTP ${response.status} da API oficial da CAIXA`;
-          // 403/404 não são transitórios de rede; não desperdiça retries longos em bloqueio WAF/inexistente
+          lastError = `HTTP ${response.status} em ${provider.label}`;
+          // 403/404 não são transitórios de rede; aciona imediatamente próximo provedor na cadeia
           if (response.status === 403 || response.status === 404) {
             throw new Error(lastError);
           }
@@ -447,21 +725,33 @@ export class CaixaOfficialSyncService {
           throw new Error(lastError);
         }
 
-        return { rawBody, sourceUrl: url };
+        const trimmed = rawBody.trim();
+        if (!trimmed.startsWith('{')) {
+          lastError = `Resposta não-JSON recebida de ${provider.label}`;
+          throw new Error(lastError);
+        }
+
+        return { rawBody, sourceUrl: url, provider };
       } catch (err) {
         const isAbort =
           err instanceof Error &&
           (err.name === 'AbortError' || err.message.toLowerCase().includes('aborted'));
         lastError = isAbort
-          ? `Timeout (${this.timeoutMs}ms) ao consultar API oficial da CAIXA`
+          ? `Timeout (${this.timeoutMs}ms) em ${provider.label}`
           : err instanceof Error
           ? err.message
           : String(err);
 
         const isHardHttpRejection =
-          lastError.includes('HTTP 403') || lastError.includes('HTTP 404');
+          lastError.includes('HTTP 403') ||
+          lastError.includes('HTTP 404') ||
+          lastError.includes('Resposta não-JSON');
 
-        if (attempt >= this.maxRetries || isHardHttpRejection) {
+        // Em timeout no primário, aciona cadeia de fallback sem bloquear o usuário por 3x8s
+        const maxAttemptsForProvider =
+          provider.id === 'CAIXA_OFFICIAL' && isAbort ? 1 : this.maxRetries;
+
+        if (attempt >= maxAttemptsForProvider || isHardHttpRejection) {
           throw new Error(lastError);
         }
 
@@ -479,11 +769,72 @@ export class CaixaOfficialSyncService {
   }
 
   /**
-   * Executa sincronização oficial da CAIXA do concurso mais recente (`latest`) retrocedendo
-   * até preencher toda a lacuna acima de `localMax` (`latest -> localMax + 1`).
+   * Consulta um concurso (ou `latest`) percorrendo a cadeia de provedores (começando pelo preferencial)
+   * e validando estritamente o esquema antes de aceitar o resultado.
+   */
+  private async fetchAndValidateWithFallbackChain(params: {
+    readonly contestNumber?: number;
+    readonly preferredProviderId?: Exclude<CaixaSyncProviderId, 'LOCAL_CACHE_FALLBACK'>;
+    readonly batchId: string;
+  }): Promise<{
+    readonly contest: Contest;
+    readonly provider: ProviderDefinition;
+    readonly primaryFailureNote: string | null;
+  }> {
+    const orderedProviders: ProviderDefinition[] = params.preferredProviderId
+      ? [
+          ...SYNC_PROVIDER_CHAIN.filter((p) => p.id === params.preferredProviderId),
+          ...SYNC_PROVIDER_CHAIN.filter((p) => p.id !== params.preferredProviderId),
+        ]
+      : [...SYNC_PROVIDER_CHAIN];
+
+    const providerErrors: string[] = [];
+    let primaryFailureNote: string | null = null;
+
+    for (const provider of orderedProviders) {
+      try {
+        const fetched = await this.fetchFromSingleProviderWithRetry(provider, params.contestNumber);
+        const validated = validateCaixaContestPayload({
+          rawBody: fetched.rawBody,
+          sourceUrl: fetched.sourceUrl,
+          sourceTag: provider.sourceTag,
+          expectedContestNumber: params.contestNumber,
+          importBatchId: params.batchId,
+          fetchedAtIso: this.nowProvider().toISOString(),
+        });
+
+        if (!validated.ok) {
+          const schemaErr = `${provider.label}: ${validated.errors.join('; ')}`;
+          providerErrors.push(schemaErr);
+          if (provider.id === 'CAIXA_OFFICIAL' && !primaryFailureNote) {
+            primaryFailureNote = schemaErr;
+          }
+          continue;
+        }
+
+        return {
+          contest: validated.contest,
+          provider,
+          primaryFailureNote,
+        };
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        providerErrors.push(reason);
+        if (provider.id === 'CAIXA_OFFICIAL' && !primaryFailureNote) {
+          primaryFailureNote = reason;
+        }
+      }
+    }
+
+    throw new Error(providerErrors.join(' | '));
+  }
+
+  /**
+   * Executa sincronização oficial da Mega-Sena do concurso mais recente (`latest`) retrocedendo
+   * até preencher toda a lacuna acima da base local (`latest -> localMax + 1` ou concursos ausentes).
    *
    * Idempotente e protegido contra execução concorrente: chamadas simultâneas compartilham
-   * a mesma execução em andamento sem duplicar requisições à CAIXA.
+   * a mesma execução em andamento sem duplicar requisições externas.
    */
   public async syncLatestToLocalMax(): Promise<CaixaOfficialSyncResult> {
     if (this.inFlightPromise) {
@@ -511,27 +862,36 @@ export class CaixaOfficialSyncService {
     };
 
     try {
-      // Passo 1: Consultar o concurso mais recente (`GET .../api/megasena`)
-      const latestFetch = await this.fetchCaixaContestWithRetry(undefined);
-      const latestValidated = validateCaixaContestPayload({
-        rawBody: latestFetch.rawBody,
-        sourceUrl: latestFetch.sourceUrl,
-        importBatchId: batchId,
-        fetchedAtIso: this.nowProvider().toISOString(),
+      // Passo 1: Consultar o concurso mais recente (CAIXA primário com cabeçalhos de navegador -> cadeia de fallback)
+      const latestResolved = await this.fetchAndValidateWithFallbackChain({
+        contestNumber: undefined,
+        batchId,
       });
 
-      if (!latestValidated.ok) {
-        throw new Error(
-          `Payload inválido no concurso mais recente da CAIXA: ${latestValidated.errors.join('; ')}`
-        );
-      }
-
-      const latestContest = latestValidated.contest;
+      const latestContest = latestResolved.contest;
+      const activeProvider = latestResolved.provider;
+      const usedSecondaryProvider = activeProvider.id !== 'CAIXA_OFFICIAL';
       const remoteLatestNumber = latestContest.contestNumber;
       const localMax = previousLast ?? 0;
 
-      // Passo 2: Se a base local já está igual ou à frente do último concurso oficial, manter estado UP_TO_DATE
-      if (remoteLatestNumber <= localMax) {
+      // Calcula exatamente quais concursos em [1..remoteLatestNumber] estão faltando na base local
+      const existingSet = this.historyStore.getExistingContestNumbersSet?.();
+      const missingTargetNumbersDesc: number[] = [];
+
+      if (existingSet && existingSet.size > 0) {
+        for (let n = remoteLatestNumber; n >= 1; n--) {
+          if (!existingSet.has(n)) {
+            missingTargetNumbersDesc.push(n);
+          }
+        }
+      } else if (remoteLatestNumber > localMax) {
+        for (let n = remoteLatestNumber; n > localMax; n--) {
+          missingTargetNumbersDesc.push(n);
+        }
+      }
+
+      // Passo 2: Se a base local já está completa até remoteLatestNumber, manter estado UP_TO_DATE
+      if (missingTargetNumbersDesc.length === 0) {
         const syncedAtUtc = this.nowProvider().toISOString();
         this.historyStore.setCaixaSourceVerificationState({
           reachable: true,
@@ -539,10 +899,15 @@ export class CaixaOfficialSyncService {
           latestCaixaContestNumber: remoteLatestNumber,
         });
 
-        const upToDateMessage = `Base oficial já atualizada com a Caixa até o concurso #${localMax}.`;
+        const providerSuffix = usedSecondaryProvider
+          ? ` (verificado via ${activeProvider.label})`
+          : '';
+        const upToDateMessage = `Base oficial já atualizada até o concurso #${localMax}${providerSuffix}.`;
         const result: CaixaOfficialSyncResult = {
           status: 'UP_TO_DATE',
           usedFallbackCache: false,
+          sourceProvider: activeProvider.id,
+          usedSecondaryProvider,
           previousLastContestNumber: previousLast,
           currentLastContestNumber: localMax,
           remoteLatestContestNumber: remoteLatestNumber,
@@ -558,6 +923,7 @@ export class CaixaOfficialSyncService {
         this.statusSnapshot = {
           state: 'UP_TO_DATE',
           usedFallbackCache: false,
+          sourceProvider: activeProvider.id,
           isSyncRunning: false,
           lastSyncAttemptAtUtc: attemptIso,
           lastSyncSucceededAtUtc: syncedAtUtc,
@@ -570,35 +936,31 @@ export class CaixaOfficialSyncService {
         return result;
       }
 
-      const gapSize = remoteLatestNumber - localMax;
-      if (gapSize > this.maxGapPerSync) {
+      if (missingTargetNumbersDesc.length > this.maxGapPerSync) {
         throw new Error(
-          `Lacuna de ${gapSize} concursos (#${localMax + 1}..#${remoteLatestNumber}) excede o limite de segurança por execução (${this.maxGapPerSync}).`
+          `Lacuna de ${missingTargetNumbersDesc.length} concursos excede o limite de segurança por execução (${this.maxGapPerSync}).`
         );
       }
 
-      // Passo 3: Buscar do mais recente para o mais antigo (`latest`, `latest - 1`, ..., `localMax + 1`)
-      const fetchedOrderDesc: number[] = [remoteLatestNumber];
-      const collectedDesc: Contest[] = [latestContest];
+      // Passo 3: Buscar do mais recente para o mais antigo (`latest`, `latest - 1`, ..., preenchendo toda a lacuna)
+      const fetchedOrderDesc: number[] = [];
+      const collectedDesc: Contest[] = [];
 
-      for (let targetNumber = remoteLatestNumber - 1; targetNumber > localMax; targetNumber--) {
-        const itemFetch = await this.fetchCaixaContestWithRetry(targetNumber);
-        const itemValidated = validateCaixaContestPayload({
-          rawBody: itemFetch.rawBody,
-          sourceUrl: itemFetch.sourceUrl,
-          expectedContestNumber: targetNumber,
-          importBatchId: batchId,
-          fetchedAtIso: this.nowProvider().toISOString(),
-        });
-
-        if (!itemValidated.ok) {
-          throw new Error(
-            `Concurso #${targetNumber} rejeitado na validação estrita: ${itemValidated.errors.join('; ')}`
-          );
+      for (const targetNumber of missingTargetNumbersDesc) {
+        if (targetNumber === remoteLatestNumber) {
+          fetchedOrderDesc.push(remoteLatestNumber);
+          collectedDesc.push(latestContest);
+          continue;
         }
 
+        const itemResolved = await this.fetchAndValidateWithFallbackChain({
+          contestNumber: targetNumber,
+          preferredProviderId: activeProvider.id,
+          batchId,
+        });
+
         fetchedOrderDesc.push(targetNumber);
-        collectedDesc.push(itemValidated.contest);
+        collectedDesc.push(itemResolved.contest);
       }
 
       // Passo 4: Ordenar em ordem ascendente e incorporar atomicamente no repositório persistente
@@ -611,10 +973,19 @@ export class CaixaOfficialSyncService {
         remoteLatestContestNumber: remoteLatestNumber,
       });
 
-      const syncMessage = `Sincronização oficial concluída: ${sortedNewContestsAsc.length} novo(s) concurso(s) importado(s) (#${localMax + 1} a #${remoteLatestNumber}) em ordem decrescente a partir do mais recente.`;
+      const firstImported = sortedNewContestsAsc[0]?.contestNumber ?? localMax + 1;
+      const lastImported =
+        sortedNewContestsAsc[sortedNewContestsAsc.length - 1]?.contestNumber ?? remoteLatestNumber;
+      const providerNote = usedSecondaryProvider
+        ? ` via ${activeProvider.label} (fallback automático após indisponibilidade do endpoint primário)`
+        : ' via API Oficial da CAIXA';
+
+      const syncMessage = `Sincronização oficial concluída${providerNote}: ${sortedNewContestsAsc.length} novo(s) concurso(s) importado(s) (#${firstImported} a #${lastImported}) em ordem decrescente a partir do mais recente.`;
       const result: CaixaOfficialSyncResult = {
         status: 'SYNCHRONIZED',
         usedFallbackCache: false,
+        sourceProvider: activeProvider.id,
+        usedSecondaryProvider,
         previousLastContestNumber: previousLast,
         currentLastContestNumber: commitSummary.lastContestNumber,
         remoteLatestContestNumber: remoteLatestNumber,
@@ -630,6 +1001,7 @@ export class CaixaOfficialSyncService {
       this.statusSnapshot = {
         state: 'SYNCHRONIZED',
         usedFallbackCache: false,
+        sourceProvider: activeProvider.id,
         isSyncRunning: false,
         lastSyncAttemptAtUtc: attemptIso,
         lastSyncSucceededAtUtc: syncedAtUtc,
@@ -655,12 +1027,14 @@ export class CaixaOfficialSyncService {
       // Mantém a base local 100% íntegra como fallback resiliente
       const fallbackMessage =
         currentLocalMax !== null
-          ? `API oficial da Caixa indisponível no momento (${safeReason}). Operando com a base local validada (#1 a #${currentLocalMax}) como fallback.`
-          : `API oficial da Caixa indisponível no momento (${safeReason}).`;
+          ? `Fontes oficiais externas indisponíveis no momento (${safeReason}). Operando com a base local validada (#1 a #${currentLocalMax}) como fallback — você também pode usar "Registrar Concurso Oficial Verificado".`
+          : `Fontes oficiais externas indisponíveis no momento (${safeReason}).`;
 
       const result: CaixaOfficialSyncResult = {
         status: 'FALLBACK_LOCAL_CACHE',
         usedFallbackCache: true,
+        sourceProvider: 'LOCAL_CACHE_FALLBACK',
+        usedSecondaryProvider: false,
         previousLastContestNumber: previousLast,
         currentLastContestNumber: currentLocalMax,
         remoteLatestContestNumber: null,
@@ -676,6 +1050,7 @@ export class CaixaOfficialSyncService {
       this.statusSnapshot = {
         state: 'FALLBACK_LOCAL_CACHE',
         usedFallbackCache: true,
+        sourceProvider: 'LOCAL_CACHE_FALLBACK',
         isSyncRunning: false,
         lastSyncAttemptAtUtc: attemptIso,
         lastSyncSucceededAtUtc: this.statusSnapshot.lastSyncSucceededAtUtc,

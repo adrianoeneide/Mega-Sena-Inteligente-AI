@@ -26,7 +26,10 @@ export {
   FROZEN_ARTIFACT_SHA256_MANIFEST,
   CaixaOfficialSyncService,
   OFFICIAL_CAIXA_MEGASENA_API_URL,
+  SECONDARY_LOTERIASCAIXA_API_URL,
+  TERTIARY_GUIDI_API_URL,
   validateCaixaContestPayload,
+  buildVerifiedManualOfficialContest,
 } from './PersistentOfficialHistoryStore';
 
 

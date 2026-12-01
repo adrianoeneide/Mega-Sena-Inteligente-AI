@@ -44,6 +44,7 @@ import {
 export interface PersistentStoreConfig {
   readonly primaryFilePath?: string;
   readonly backupFilePath?: string;
+  readonly runtimeOverlayFilePath?: string;
   readonly simulateUnverifiedCaixaSource?: boolean;
 }
 
@@ -177,6 +178,8 @@ export class PersistentOfficialHistoryStore {
 
   private readonly primaryFilePath: string;
   private readonly backupFilePath: string;
+  private readonly runtimeOverlayFilePath: string | null;
+  private baseArtifactMaxContestNumber = 0;
   private repository: OfficialCaixaContestRepository;
   private sourceContestsSnapshot: Contest[] = [];
   private metadataHeader: Record<string, unknown> = {};
@@ -235,6 +238,11 @@ export class PersistentOfficialHistoryStore {
     this.backupFilePath =
       config.backupFilePath ??
       `${this.primaryFilePath.replace(/\.json$/i, '')}.backup.json`;
+    this.runtimeOverlayFilePath =
+      typeof config.runtimeOverlayFilePath === 'string' &&
+      config.runtimeOverlayFilePath.trim().length > 0
+        ? path.resolve(config.runtimeOverlayFilePath.trim())
+        : null;
     this.caixaSourceReachable = !config.simulateUnverifiedCaixaSource;
     this.repository = new OfficialCaixaContestRepository([]);
     this.initializeFromPersistentStorage();
@@ -244,6 +252,8 @@ export class PersistentOfficialHistoryStore {
    * Inicializa o repositório a partir do armazenamento persistente.
    * Se o arquivo primário estiver corrompido ou incompleto e existir cópia de segurança válida (.backup.json),
    * restaura automaticamente o histórico íntegro a partir do backup e recalcula todos os hashes SHA-256.
+   * Quando configurado `runtimeOverlayFilePath`, aplica o delta incremental persistido em runtime sem mutar
+   * o artefato versionado base.
    */
   public initializeFromPersistentStorage(): void {
     const loadedPrimary = this.tryReadAndValidateStoreFile(this.primaryFilePath);
@@ -251,6 +261,8 @@ export class PersistentOfficialHistoryStore {
       this.sourceContestsSnapshot = loadedPrimary.contests;
       this.metadataHeader = loadedPrimary.metadata;
       this.primaryIntegritySha256 = loadedPrimary.fileSha256;
+      this.baseArtifactMaxContestNumber =
+        loadedPrimary.contests[loadedPrimary.contests.length - 1]?.contestNumber ?? 0;
       this.repository = new OfficialCaixaContestRepository(loadedPrimary.contests);
       this.extractSourceVerificationMetadata(loadedPrimary.metadata, loadedPrimary.contests);
 
@@ -260,6 +272,7 @@ export class PersistentOfficialHistoryStore {
       } else {
         this.backupIntegritySha256 = loadedBackup.fileSha256;
       }
+      this.applyRuntimeOverlayIfPresent();
       return;
     }
 
@@ -268,6 +281,8 @@ export class PersistentOfficialHistoryStore {
     if (loadedBackup.ok && loadedBackup.contests.length > 0) {
       this.sourceContestsSnapshot = loadedBackup.contests;
       this.metadataHeader = loadedBackup.metadata;
+      this.baseArtifactMaxContestNumber =
+        loadedBackup.contests[loadedBackup.contests.length - 1]?.contestNumber ?? 0;
       this.repository = new OfficialCaixaContestRepository(loadedBackup.contests);
       this.lastRecoveryAtUtc = new Date().toISOString();
       this.primaryIntegritySha256 = loadedBackup.fileSha256;
@@ -278,11 +293,173 @@ export class PersistentOfficialHistoryStore {
         loadedBackup.contests,
         loadedBackup.metadata
       );
+      this.applyRuntimeOverlayIfPresent();
       return;
     }
 
     this.sourceContestsSnapshot = [];
+    this.baseArtifactMaxContestNumber = 0;
     this.repository = new OfficialCaixaContestRepository([]);
+    this.applyRuntimeOverlayIfPresent();
+  }
+
+  private applyRuntimeOverlayIfPresent(): void {
+    if (!this.runtimeOverlayFilePath || !fs.existsSync(this.runtimeOverlayFilePath)) {
+      return;
+    }
+    const overlayLoaded = this.tryReadAndValidateOverlayFile(this.runtimeOverlayFilePath);
+    if (!overlayLoaded.ok || overlayLoaded.contests.length === 0) {
+      return;
+    }
+
+    const mergedMap = new Map<number, Contest>();
+    for (const existing of this.repository.getValidatedContestsSortedAsc()) {
+      mergedMap.set(existing.contestNumber, existing);
+    }
+
+    let added = 0;
+    for (const deltaItem of overlayLoaded.contests) {
+      if (deltaItem.contestNumber <= this.baseArtifactMaxContestNumber) {
+        continue;
+      }
+      const validation = ContestPhase3Validator.validateContestStructure(deltaItem);
+      if (validation.isValid && !mergedMap.has(deltaItem.contestNumber)) {
+        mergedMap.set(deltaItem.contestNumber, deltaItem);
+        added++;
+      }
+    }
+
+    if (added === 0) {
+      return;
+    }
+
+    const mergedSortedAsc = Array.from(mergedMap.values()).sort(
+      (a, b) => a.contestNumber - b.contestNumber
+    );
+    const latestRecord = mergedSortedAsc[mergedSortedAsc.length - 1] ?? null;
+    this.sourceContestsSnapshot = [...mergedSortedAsc];
+    this.repository = new OfficialCaixaContestRepository(mergedSortedAsc);
+    if (typeof overlayLoaded.metadata.lastSourceVerificationAt === 'string') {
+      this.lastSourceVerificationAtUtc = overlayLoaded.metadata.lastSourceVerificationAt;
+    }
+    if (latestRecord) {
+      this.lastVerifiedCaixaContestNumber = Math.max(
+        this.lastVerifiedCaixaContestNumber ?? 0,
+        latestRecord.contestNumber
+      );
+    }
+  }
+
+  private tryReadAndValidateOverlayFile(filePath: string): {
+    readonly ok: boolean;
+    readonly contests: Contest[];
+    readonly metadata: Record<string, unknown>;
+    readonly fileSha256: string | null;
+    readonly error?: string;
+  } {
+    try {
+      if (!fs.existsSync(filePath)) {
+        return { ok: false, contests: [], metadata: {}, fileSha256: null, error: 'Overlay ausente.' };
+      }
+      const rawText = fs.readFileSync(filePath, 'utf8');
+      const fileSha256 = computeSha256Hex(rawText);
+      const parsed = JSON.parse(rawText) as {
+        metadata?: Record<string, unknown>;
+        contests?: unknown[];
+      };
+      if (!parsed || !Array.isArray(parsed.contests)) {
+        return {
+          ok: false,
+          contests: [],
+          metadata: {},
+          fileSha256: null,
+          error: 'Estrutura JSON de overlay inválida.',
+        };
+      }
+      const seen = new Set<number>();
+      const validContests: Contest[] = [];
+      for (const rawItem of parsed.contests) {
+        const normalized = ensureUnifiedContestSchema(rawItem as Contest);
+        const check = ContestPhase3Validator.validateContestStructure(normalized);
+        if (!check.isValid || seen.has(normalized.contestNumber)) {
+          return {
+            ok: false,
+            contests: [],
+            metadata: {},
+            fileSha256: null,
+            error: `Falha de integridade no overlay (concurso #${normalized.contestNumber}).`,
+          };
+        }
+        seen.add(normalized.contestNumber);
+        validContests.push(normalized);
+      }
+      validContests.sort((a, b) => a.contestNumber - b.contestNumber);
+      return {
+        ok: true,
+        contests: validContests,
+        metadata: parsed.metadata ?? {},
+        fileSha256,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        contests: [],
+        metadata: {},
+        fileSha256: null,
+        error: redactSensitiveStrings(err instanceof Error ? err.message : String(err)),
+      };
+    }
+  }
+
+  private writeRuntimeOverlayAtomically(
+    targetPath: string,
+    deltaContests: readonly Contest[],
+    overlayMetadata: Record<string, unknown>
+  ): void {
+    const seen = new Set<number>();
+    const normalizedDelta: Contest[] = [];
+    for (const item of deltaContests) {
+      const normalized = ensureUnifiedContestSchema(item);
+      const check = ContestPhase3Validator.validateContestStructure(normalized);
+      if (!check.isValid) {
+        throw new Error(
+          `Gravação de overlay bloqueada: concurso #${normalized.contestNumber} inválido (${check.errors.join('; ')}).`
+        );
+      }
+      if (seen.has(normalized.contestNumber)) {
+        throw new Error(
+          `Gravação de overlay bloqueada: concurso duplicado #${normalized.contestNumber}.`
+        );
+      }
+      seen.add(normalized.contestNumber);
+      normalizedDelta.push(normalized);
+    }
+    normalizedDelta.sort((a, b) => a.contestNumber - b.contestNumber);
+
+    const payload = {
+      metadata: {
+        ...overlayMetadata,
+        updatedAt: new Date().toISOString(),
+        deltaContestsCount: normalizedDelta.length,
+      },
+      contests: normalizedDelta,
+    };
+
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+    const tmpPath = `${targetPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+
+    const verifyTmp = this.tryReadAndValidateOverlayFile(tmpPath);
+    if (!verifyTmp.ok || verifyTmp.contests.length !== normalizedDelta.length) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+      throw new Error('Falha na verificação pós-escrita do arquivo de overlay temporário.');
+    }
+
+    fs.renameSync(tmpPath, targetPath);
   }
 
   private extractSourceVerificationMetadata(
@@ -629,6 +806,42 @@ export class PersistentOfficialHistoryStore {
     return this.repository.getLatestValidatedContest()?.contestNumber ?? null;
   }
 
+  public getExistingContestNumbersSet(): ReadonlySet<number> {
+    return new Set(this.repository.getValidatedContestsSortedAsc().map((c) => c.contestNumber));
+  }
+
+  private persistMergedHistoryAtomically(
+    mergedSortedAsc: readonly Contest[],
+    updatedMetadata: Record<string, unknown>
+  ): void {
+    if (this.runtimeOverlayFilePath) {
+      const deltaContests = mergedSortedAsc.filter(
+        (c) => c.contestNumber > this.baseArtifactMaxContestNumber
+      );
+      const overlayMetadata: Record<string, unknown> = {
+        ...updatedMetadata,
+        storageLayer: 'RUNTIME_INCREMENTAL_OVERLAY',
+        baseArtifactMaxContestNumber: this.baseArtifactMaxContestNumber,
+        deltaContestsCount: deltaContests.length,
+      };
+      this.writeRuntimeOverlayAtomically(
+        this.runtimeOverlayFilePath,
+        deltaContests,
+        overlayMetadata
+      );
+      const overlayBackupPath = `${this.runtimeOverlayFilePath.replace(/\.json$/i, '')}.backup.json`;
+      this.writeRuntimeOverlayAtomically(overlayBackupPath, deltaContests, overlayMetadata);
+      return;
+    }
+
+    this.writeValidatedPayloadAtomically(this.primaryFilePath, mergedSortedAsc, updatedMetadata);
+    const reloadedPrimary = this.tryReadAndValidateStoreFile(this.primaryFilePath);
+    if (reloadedPrimary.ok) {
+      this.primaryIntegritySha256 = reloadedPrimary.fileSha256;
+    }
+    this.createBackupSnapshot();
+  }
+
   /**
    * Incorpora atomicamente um lote de novos concursos oficiais já validados (ex.: lacuna buscada
    * do mais recente para o mais antigo pela CaixaOfficialSyncService), garantindo ordenação
@@ -655,7 +868,7 @@ export class PersistentOfficialHistoryStore {
     }
 
     this.isSyncRunning = true;
-    const backupCreated = this.createBackupSnapshot();
+    const backupCreated = this.runtimeOverlayFilePath ? false : this.createBackupSnapshot();
     const previousCount = this.repository.getValidatedContestCount();
 
     try {
@@ -671,6 +884,14 @@ export class PersistentOfficialHistoryStore {
           throw new Error(
             `Concurso #${normalized.contestNumber} inválido na incorporação atômica: ${validation.errors.join('; ')}`
           );
+        }
+        // Nunca sobrescreve concursos da base imutável já homologada
+        if (
+          this.runtimeOverlayFilePath &&
+          normalized.contestNumber <= this.baseArtifactMaxContestNumber &&
+          mergedMap.has(normalized.contestNumber)
+        ) {
+          continue;
         }
         mergedMap.set(normalized.contestNumber, normalized);
       }
@@ -705,7 +926,7 @@ export class PersistentOfficialHistoryStore {
         lastDrawDate: latestRecord?.drawDate ?? null,
       };
 
-      this.writeValidatedPayloadAtomically(this.primaryFilePath, mergedSortedAsc, updatedMetadata);
+      this.persistMergedHistoryAtomically(mergedSortedAsc, updatedMetadata);
       this.metadataHeader = updatedMetadata;
       this.sourceContestsSnapshot = [...mergedSortedAsc];
       this.repository = new OfficialCaixaContestRepository(mergedSortedAsc);
@@ -715,12 +936,6 @@ export class PersistentOfficialHistoryStore {
         verificationMeta.remoteLatestContestNumber,
         latestRecord?.contestNumber ?? 0
       );
-
-      const reloadedPrimary = this.tryReadAndValidateStoreFile(this.primaryFilePath);
-      if (reloadedPrimary.ok) {
-        this.primaryIntegritySha256 = reloadedPrimary.fileSha256;
-      }
-      this.createBackupSnapshot();
 
       this.recordSyncSecurityAudit(
         'ALLOWED_INTERNAL_SYNC',
@@ -741,6 +956,109 @@ export class PersistentOfficialHistoryStore {
         err instanceof Error
           ? err.message
           : 'Erro durante incorporação atômica; histórico anterior preservado.'
+      );
+      this.recordSyncSecurityAudit('SYNC_FAILED_RESTORED_BACKUP', safeMsg);
+      throw new Error(safeMsg);
+    } finally {
+      this.isSyncRunning = false;
+    }
+  }
+
+  /**
+   * Contingência determinística: incorpora um único concurso oficial verificado informado por usuário
+   * autenticado quando os endpoints externos estiverem bloqueados pela rede do servidor.
+   * Nunca sobrescreve concursos já validados na base e mantém validação estrita de esquema e SHA-256.
+   */
+  public registerVerifiedOfficialContest(
+    contest: Contest,
+    meta: {
+      readonly verifiedAtUtc: string;
+      readonly registeredByUserId: string;
+    }
+  ): {
+    readonly contest: Contest;
+    readonly totalValidatedContests: number;
+    readonly lastContestNumber: number | null;
+    readonly primaryIntegritySha256: string | null;
+    readonly backupIntegritySha256: string | null;
+  } {
+    if (this.isSyncRunning) {
+      this.recordSyncSecurityAudit(
+        'BLOCKED_CONCURRENT_EXECUTION',
+        'Registro de concurso oficial bloqueado por sincronização concorrente em andamento.'
+      );
+      throw new Error('CONCURRENT_SYNC_IN_PROGRESS: Sincronização já está em andamento.');
+    }
+
+    const normalized = ensureUnifiedContestSchema(contest);
+    const validation = ContestPhase3Validator.validateContestStructure(normalized);
+    if (!validation.isValid) {
+      throw new Error(
+        `INVALID_CONTEST_SCHEMA: Concurso #${normalized.contestNumber} inválido: ${validation.errors.join('; ')}`
+      );
+    }
+
+    if (this.repository.getValidatedContestByNumber(normalized.contestNumber)) {
+      throw new Error(
+        `CONTEST_ALREADY_EXISTS: O concurso #${normalized.contestNumber} já consta na base oficial validada e não pode ser sobrescrito.`
+      );
+    }
+
+    this.isSyncRunning = true;
+    const backupCreated = this.runtimeOverlayFilePath ? false : this.createBackupSnapshot();
+
+    try {
+      const mergedMap = new Map<number, Contest>();
+      for (const existing of this.repository.getValidatedContestsSortedAsc()) {
+        mergedMap.set(existing.contestNumber, existing);
+      }
+      mergedMap.set(normalized.contestNumber, normalized);
+
+      const mergedSortedAsc = Array.from(mergedMap.values()).sort(
+        (a, b) => a.contestNumber - b.contestNumber
+      );
+      const latestRecord = mergedSortedAsc[mergedSortedAsc.length - 1] ?? null;
+
+      const updatedMetadata: Record<string, unknown> = {
+        ...this.metadataHeader,
+        updatedAt: meta.verifiedAtUtc,
+        lastSourceVerificationAt: meta.verifiedAtUtc,
+        totalContests: mergedSortedAsc.length,
+        lastContestNumber: latestRecord?.contestNumber ?? null,
+        lastDrawDate: latestRecord?.drawDate ?? null,
+      };
+
+      this.persistMergedHistoryAtomically(mergedSortedAsc, updatedMetadata);
+      this.metadataHeader = updatedMetadata;
+      this.sourceContestsSnapshot = [...mergedSortedAsc];
+      this.repository = new OfficialCaixaContestRepository(mergedSortedAsc);
+      this.caixaSourceReachable = true;
+      this.lastSourceVerificationAtUtc = meta.verifiedAtUtc;
+      this.lastVerifiedCaixaContestNumber = Math.max(
+        this.lastVerifiedCaixaContestNumber ?? 0,
+        latestRecord?.contestNumber ?? 0
+      );
+
+      this.recordSyncSecurityAudit(
+        'ALLOWED_INTERNAL_SYNC',
+        `Concurso oficial #${normalized.contestNumber} (${normalized.drawDate}) registrado por contingência autenticada (uid=${meta.registeredByUserId.slice(0, 8)}).`
+      );
+
+      return {
+        contest: normalized,
+        totalValidatedContests: mergedSortedAsc.length,
+        lastContestNumber: latestRecord?.contestNumber ?? null,
+        primaryIntegritySha256: this.primaryIntegritySha256,
+        backupIntegritySha256: this.backupIntegritySha256,
+      };
+    } catch (err) {
+      if (backupCreated) {
+        this.restoreFromBackupSnapshot();
+      }
+      const safeMsg = redactSensitiveStrings(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao registrar concurso oficial; histórico anterior preservado.'
       );
       this.recordSyncSecurityAudit('SYNC_FAILED_RESTORED_BACKUP', safeMsg);
       throw new Error(safeMsg);
@@ -1048,5 +1366,8 @@ export {
 export {
   CaixaOfficialSyncService,
   OFFICIAL_CAIXA_MEGASENA_API_URL,
+  SECONDARY_LOTERIASCAIXA_API_URL,
+  TERTIARY_GUIDI_API_URL,
   validateCaixaContestPayload,
+  buildVerifiedManualOfficialContest,
 } from '../../infrastructure/caixa/CaixaOfficialSyncService';
