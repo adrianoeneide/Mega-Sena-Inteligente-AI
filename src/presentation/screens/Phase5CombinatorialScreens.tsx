@@ -63,6 +63,9 @@ export {
 
 interface Phase5CombinatorialProps {
   readonly userId: string;
+  readonly historyRevision?: number;
+  readonly isSyncingCaixa?: boolean;
+  readonly onSyncCaixa?: () => void;
   readonly onNavigateToMyGames?: () => void;
   readonly onNavigateToGenerate?: () => void;
   readonly onPortfolioUpdated?: (summary: {
@@ -1408,6 +1411,9 @@ function validateClientManualInputs(
  */
 export const Phase5MyGamesScreen: React.FC<Phase5CombinatorialProps> = ({
   userId,
+  historyRevision = 0,
+  isSyncingCaixa = false,
+  onSyncCaixa,
   onNavigateToGenerate,
   onPortfolioUpdated,
 }) => {
@@ -1496,7 +1502,7 @@ export const Phase5MyGamesScreen: React.FC<Phase5CombinatorialProps> = ({
 
   useEffect(() => {
     void fetchSavedGames();
-  }, [fetchSavedGames]);
+  }, [fetchSavedGames, historyRevision]);
 
   const handleDeleteGame = async (gameId: string) => {
     setErrorMsg(null);
@@ -1656,6 +1662,24 @@ export const Phase5MyGamesScreen: React.FC<Phase5CombinatorialProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {onSyncCaixa && (
+              <button
+                type="button"
+                disabled={isSyncingCaixa}
+                onClick={onSyncCaixa}
+                aria-label="Sincronizar resultados oficiais da Caixa e atualizar conferência de bilhetes"
+                className="min-h-[44px] px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#14201B] hover:bg-emerald-50 dark:hover:bg-emerald-950/60 border border-slate-200 dark:border-emerald-800/60 text-xs sm:text-sm font-semibold text-slate-700 dark:text-emerald-200 transition-colors flex items-center gap-2 whitespace-nowrap disabled:opacity-60 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 ${
+                    isSyncingCaixa ? 'animate-spin' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>{isSyncingCaixa ? 'Sincronizando...' : 'Sincronizar Caixa'}</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setIsManualPanelOpen((prev) => !prev)}

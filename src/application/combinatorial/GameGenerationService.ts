@@ -485,12 +485,23 @@ export class GameGenerationService {
   } {
     const userId = GameGenerationService.sanitizeUserId(rawUserId);
     const defaultNextContest = this.resolveDefaultNextContestNumber();
-    const contestNumber =
+    const explicitContestNumber =
       typeof rawContestNumber === 'number' && Number.isInteger(rawContestNumber) && rawContestNumber > 0
         ? rawContestNumber
         : typeof rawContestNumber === 'string' && /^\d+$/.test(rawContestNumber.trim())
         ? Number.parseInt(rawContestNumber.trim(), 10)
-        : defaultNextContest;
+        : null;
+
+    let contestNumber = explicitContestNumber ?? defaultNextContest;
+    if (explicitContestNumber === null) {
+      const upcomingItems = this.repository.listSavedGamesForUser(userId, defaultNextContest);
+      if (upcomingItems.length === 0) {
+        const allUserSaved = this.repository.listSavedGamesForUser(userId);
+        if (allUserSaved.length > 0) {
+          contestNumber = allUserSaved[0].contestNumber;
+        }
+      }
+    }
 
     let checkAgainstContestNumber: number | null = null;
     if (

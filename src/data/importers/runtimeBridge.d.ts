@@ -24,6 +24,9 @@ export {
   BacktestService,
   ProductionReadinessAuditor,
   FROZEN_ARTIFACT_SHA256_MANIFEST,
+  CaixaOfficialSyncService,
+  OFFICIAL_CAIXA_MEGASENA_API_URL,
+  validateCaixaContestPayload,
 } from './PersistentOfficialHistoryStore';
 
 

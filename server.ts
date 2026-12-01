@@ -13,6 +13,11 @@ import type { AiProviderAdapterOptions } from './src/data/ai/AiProviderAdapter';
 import type { AiAuditStorePort } from './src/data/ai/FirestoreAiAuditRepository';
 import type { FirebaseIdTokenVerifier as FirebaseIdTokenVerifierType } from './src/security/FirebaseIdTokenVerifier';
 import type {
+  CaixaOfficialSyncResult,
+  CaixaOfficialSyncService as CaixaOfficialSyncServiceType,
+  CaixaOfficialSyncServiceOptions,
+} from './src/infrastructure/caixa/CaixaOfficialSyncService';
+import type {
   AiExplanationService as AiExplanationServiceType,
   BacktestService as BacktestServiceType,
   CombinatorialPersistenceRepository as CombinatorialPersistenceRepositoryType,
@@ -27,6 +32,7 @@ import {
   AiProviderAdapter,
   BacktestHistoryRepository,
   BacktestService,
+  CaixaOfficialSyncService,
   CombinatorialAuthGuard,
   CombinatorialPersistenceRepository,
   FirebaseIdTokenVerifier,
@@ -114,6 +120,7 @@ export interface SyncEndpointSecurityOptions {
   readonly backtestStorageFilePath?: string | null;
   readonly aiAuditRepository?: AiAuditStorePort;
   readonly aiProviderOptions?: AiProviderAdapterOptions;
+  readonly caixaSyncOptions?: CaixaOfficialSyncServiceOptions;
 }
 
 function parsePositiveIntQueryParam(
@@ -158,6 +165,7 @@ export function createLotteryExpressApp(
   readonly manualDrawRepo: ManualDrawPersistenceRepositoryType;
   readonly aiService: AiExplanationServiceType;
   readonly backtestService: BacktestServiceType;
+  readonly caixaSyncService: CaixaOfficialSyncServiceType;
 } {
   // SEC-02 (Fail-Closed): Bloqueia inicialização do backend se COMBINATORIAL_AUTH_HMAC_SECRET estiver ausente, vazio ou fraco.
   CombinatorialAuthGuard.assertHmacConfigured();
@@ -213,8 +221,19 @@ export function createLotteryExpressApp(
     statisticalHistoryRepo,
     statisticalSnapshotRepo
   );
+  const caixaSyncService: CaixaOfficialSyncServiceType = new CaixaOfficialSyncService(
+    historyStore,
+    {
+      ...syncSecurityOptions.caixaSyncOptions,
+      onSyncedNewContests: (syncResult: CaixaOfficialSyncResult) => {
+        statisticalSnapshotRepo.invalidateAllSnapshots();
+        syncSecurityOptions.caixaSyncOptions?.onSyncedNewContests?.(syncResult);
+      },
+    }
+  );
+  const initialTargetContest = (historyStore.getLatestValidatedContestNumber() ?? 3080) + 1;
   const combinatorialRepo = new CombinatorialPersistenceRepository({
-    targetContestNumber: 3081,
+    targetContestNumber: initialTargetContest,
     storageFilePath: syncSecurityOptions.combinatorialStorageFilePath,
   });
   const manualDrawRepo = new ManualDrawPersistenceRepository({
@@ -369,7 +388,10 @@ export function createLotteryExpressApp(
             expectedMinContests: 3080,
             firstContestNumber: historySummary.firstContestNumber,
             lastContestNumber: historySummary.lastContestNumber,
+            lastDrawDate: historySummary.lastDrawDate,
+            latestNumbers: historySummary.latestContest?.numbers ?? [],
             localIntegrityStatus: historySummary.localIntegrityStatus,
+            caixaSync: caixaSyncService.getStatusSnapshot(),
           },
           hkdfKeyManager: {
             status: hkdfHealthy ? 'HEALTHY' : 'UNAVAILABLE',
@@ -401,10 +423,13 @@ export function createLotteryExpressApp(
     }
   });
 
-  // 1. GET "/api/lottery/summary" (Seção 8 da Fase 3.1.2)
+  // 1. GET "/api/lottery/summary" (Seção 8 da Fase 3.1.2 + Status de Sincronização Oficial CAIXA)
   app.get('/api/lottery/summary', (_req: Request, res: Response) => {
     const summaryPayload = historyStore.getSummaryResponse();
-    res.json(summaryPayload);
+    res.json({
+      ...summaryPayload,
+      caixaSyncStatus: caixaSyncService.getStatusSnapshot(),
+    });
   });
 
   // 2. GET "/api/lottery/contests" (Seção 8 da Fase 3.1.2)
@@ -646,6 +671,124 @@ export function createLotteryExpressApp(
         });
         return;
       }
+      res.status(500).json({
+        error: redactSensitiveStrings(msg),
+      });
+    }
+  });
+
+  // 5B. POST "/api/lottery/sync-caixa" — Sincronização Oficial CAIXA (do mais recente para o mais antigo)
+  // Autenticado (sessão Firebase/msia_tok ou credencial administrativa), sem parâmetros de cliente (zero SSRF),
+  // com rate-limit, trava de concorrência e fallback resiliente para o cache local validado.
+  const syncCaixaTimestamps: number[] = [];
+  app.post('/api/lottery/sync-caixa', async (req: Request, res: Response) => {
+    const hasBodyKeys =
+      req.body && typeof req.body === 'object' && Object.keys(req.body as object).length > 0;
+    const hasQueryKeys = req.query && Object.keys(req.query).length > 0;
+    if (hasBodyKeys || hasQueryKeys) {
+      historyStore.recordSyncSecurityAudit(
+        'BLOCKED_ARBITRARY_CLIENT_PAYLOAD',
+        'Tentativa bloqueada de enviar parâmetros arbitrários em /api/lottery/sync-caixa.'
+      );
+      res.status(400).json({
+        error:
+          'Parâmetros ou payload não permitidos: a sincronização oficial consulta exclusivamente a API da CAIXA.',
+      });
+      return;
+    }
+
+    const nowMs = Date.now();
+    while (
+      syncCaixaTimestamps.length > 0 &&
+      nowMs - syncCaixaTimestamps[0] > rateLimitWindowMs
+    ) {
+      syncCaixaTimestamps.shift();
+    }
+    if (syncCaixaTimestamps.length >= maxSyncPerWindow) {
+      historyStore.recordSyncSecurityAudit(
+        'BLOCKED_RATE_LIMIT',
+        `Limite de requisições excedido em /api/lottery/sync-caixa (${maxSyncPerWindow} por ${rateLimitWindowMs}ms).`
+      );
+      res.setHeader('Retry-After', String(Math.ceil(rateLimitWindowMs / 1000)));
+      res.status(429).json({
+        error: 'Muitas tentativas de sincronização com a Caixa. Aguarde alguns instantes.',
+      });
+      return;
+    }
+    syncCaixaTimestamps.push(nowMs);
+
+    if (caixaSyncService.isSyncRunning() || historyStore.isSyncCurrentlyRunning()) {
+      res.status(409).json({
+        error: 'Uma sincronização oficial com a Caixa já está em andamento.',
+      });
+      return;
+    }
+
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ') || authHeader.slice(7).trim().length === 0) {
+      res.status(401).json({
+        error:
+          'Autenticação obrigatória: entre com sua conta Google/Firebase para sincronizar concursos sob demanda.',
+      });
+      return;
+    }
+
+    const bearerToken = authHeader.slice(7).trim();
+    let authenticated = false;
+    if (syncSecurityOptions.adminTokenVerifier) {
+      try {
+        const adminCheck = await syncSecurityOptions.adminTokenVerifier(bearerToken);
+        authenticated = Boolean(adminCheck?.authorized);
+      } catch {
+        authenticated = false;
+      }
+    }
+
+    if (!authenticated) {
+      try {
+        await CombinatorialAuthGuard.authenticateRequest(
+          req.headers as Record<string, string | string[] | undefined>,
+          syncSecurityOptions.combinatorialTokenVerifier
+            ? { customVerifier: syncSecurityOptions.combinatorialTokenVerifier }
+            : { firebaseIdTokenVerifier }
+        );
+        authenticated = true;
+      } catch (authErr) {
+        const authMsg =
+          authErr instanceof Error ? authErr.message : 'AUTH_INVALID_TOKEN: Sessão inválida.';
+        const status =
+          authMsg.startsWith('SECURITY_USER_ID_SPOOFING_DETECTED:') ||
+          authMsg.startsWith('AUTH_POLICY_VIOLATION:')
+            ? 403
+            : authMsg.startsWith('AUTH_FIREBASE_UNAVAILABLE:')
+            ? 503
+            : 401;
+        res.status(status).json({
+          error: redactSensitiveStrings(authMsg),
+        });
+        return;
+      }
+    }
+
+    try {
+      const syncResult = await caixaSyncService.syncLatestToLocalMax();
+      const summaryData = historyStore.getSummaryResponse();
+      res.json({
+        syncResult,
+        usedFallbackCache: syncResult.usedFallbackCache,
+        caixaSyncStatus: caixaSyncService.getStatusSnapshot(),
+        summary: summaryData.summary,
+        latestContest: summaryData.latestContest,
+        validatedContestsCount: summaryData.validatedContestsCount,
+        lastContestNumber: summaryData.lastContestNumber,
+        lastDrawDate: summaryData.lastDrawDate,
+        integrityStatus: summaryData.integrityStatus,
+        localIntegrityStatus: summaryData.localIntegrityStatus,
+        caixaUpdateStatus: summaryData.caixaUpdateStatus,
+        lastSourceVerificationAt: summaryData.lastSourceVerificationAt,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro interno durante sincronização CAIXA.';
       res.status(500).json({
         error: redactSensitiveStrings(msg),
       });
@@ -1474,6 +1617,7 @@ export function createLotteryExpressApp(
     manualDrawRepo,
     aiService,
     backtestService,
+    caixaSyncService,
   };
 }
 
@@ -1492,6 +1636,7 @@ export function createDegradedPublicExpressApp(
 ): {
   readonly app: Express;
   readonly historyStore: PersistentOfficialHistoryStoreType;
+  readonly caixaSyncService: CaixaOfficialSyncServiceType;
 } {
   const app = express();
   app.disable('x-powered-by');
@@ -1598,6 +1743,11 @@ export function createDegradedPublicExpressApp(
     statisticalHistoryRepo,
     statisticalSnapshotRepo
   );
+  const degradedCaixaSyncService = new CaixaOfficialSyncService(historyStore, {
+    onSyncedNewContests: () => {
+      statisticalSnapshotRepo.invalidateAllSnapshots();
+    },
+  });
 
   app.get('/api/health/readiness', (_req: Request, res: Response) => {
     const historySummary = historyStore.getSummaryResponse();
@@ -1617,7 +1767,10 @@ export function createDegradedPublicExpressApp(
           expectedMinContests: 3080,
           firstContestNumber: historySummary.firstContestNumber,
           lastContestNumber: historySummary.lastContestNumber,
+          lastDrawDate: historySummary.lastDrawDate,
+          latestNumbers: historySummary.latestContest?.numbers ?? [],
           localIntegrityStatus: historySummary.localIntegrityStatus,
+          caixaSync: degradedCaixaSyncService.getStatusSnapshot(),
         },
         hkdfKeyManager: {
           status: 'UNAVAILABLE',
@@ -1638,9 +1791,12 @@ export function createDegradedPublicExpressApp(
     });
   });
 
-  // Endpoints públicos somente leitura da Base Oficial CAIXA (#1 a #3080)
+  // Endpoints públicos somente leitura da Base Oficial CAIXA
   app.get('/api/lottery/summary', (_req: Request, res: Response) => {
-    res.json(historyStore.getSummaryResponse());
+    res.json({
+      ...historyStore.getSummaryResponse(),
+      caixaSyncStatus: degradedCaixaSyncService.getStatusSnapshot(),
+    });
   });
 
   app.get('/api/lottery/contests', (req: Request, res: Response) => {
@@ -1677,7 +1833,7 @@ export function createDegradedPublicExpressApp(
       return;
     }
     res.json(
-      historyStore.queryContests({
+      historyStore.queryValidatedContestsPaginated({
         direction: rawDirection,
         page: pageCheck.value ?? 1,
         pageSize: pageSizeCheck.value ?? 20,
@@ -1697,16 +1853,16 @@ export function createDegradedPublicExpressApp(
       return;
     }
     const contestNumber = Number.parseInt(rawNum, 10);
-    const contest = historyStore.getValidatedContestByNumber(contestNumber);
+    const contest = historyStore.getRepository().getValidatedContestByNumber(contestNumber);
     if (!contest) {
       res.status(404).json({ error: `Concurso #${contestNumber} não encontrado na base validada.` });
       return;
     }
-    res.json(contest);
+    res.json({ contest });
   });
 
   app.get('/api/lottery/reconciliation', (_req: Request, res: Response) => {
-    res.json(historyStore.getReconciliationReport());
+    res.json(historyStore.getReconciliationResponse());
   });
 
   const handleDegradedStat = (
@@ -1760,21 +1916,24 @@ export function createDegradedPublicExpressApp(
   };
 
   app.all('/api/lottery/sync', respondDegradedFailClosed);
+  app.all('/api/lottery/sync-caixa', respondDegradedFailClosed);
   app.use('/api/combinatorial', respondDegradedFailClosed);
   app.use('/api/ai', respondDegradedFailClosed);
   app.use('/api/backtesting', respondDegradedFailClosed);
 
-  return { app, historyStore };
+  return { app, historyStore, caixaSyncService: degradedCaixaSyncService };
 }
 
 async function startServer() {
   let app: Express;
   let historyStore: PersistentOfficialHistoryStoreType;
+  let caixaSyncService: CaixaOfficialSyncServiceType;
 
   try {
     const initialized = createLotteryExpressApp();
     app = initialized.app;
     historyStore = initialized.historyStore;
+    caixaSyncService = initialized.caixaSyncService;
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'HMAC_SECRET_NOT_CONFIGURED';
     const isHmacConfigError =
@@ -1792,6 +1951,7 @@ async function startServer() {
     const degraded = createDegradedPublicExpressApp(reasonCode);
     app = degraded.app;
     historyStore = degraded.historyStore;
+    caixaSyncService = degraded.caixaSyncService;
   }
 
   const summary = historyStore.getSummaryResponse();
@@ -1831,6 +1991,30 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`[Server] Mega Sena Inteligente AI running on http://0.0.0.0:${PORT}`);
+
+    // Sincronização incremental automática não bloqueante no arranque (do mais recente para o mais antigo)
+    if (process.env.DISABLE_STARTUP_CAIXA_SYNC !== 'true') {
+      void caixaSyncService.syncLatestToLocalMax().then((res) => {
+        console.log(
+          JSON.stringify({
+            event: 'startup_caixa_official_sync',
+            status: res.status,
+            usedFallbackCache: res.usedFallbackCache,
+            previousLastContestNumber: res.previousLastContestNumber,
+            currentLastContestNumber: res.currentLastContestNumber,
+            newlyImportedCount: res.newlyImportedCount,
+            fallbackReason: res.fallbackReason,
+          })
+        );
+      });
+
+      // Atualização periódica controlada (a cada 6h) sem reter o event loop em shutdown
+      const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
+      const periodicTimer = setInterval(() => {
+        void caixaSyncService.syncLatestToLocalMax().catch(() => undefined);
+      }, SIX_HOURS_MS);
+      periodicTimer.unref();
+    }
   });
 }
 

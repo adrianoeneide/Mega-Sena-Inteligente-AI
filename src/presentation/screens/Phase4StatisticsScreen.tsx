@@ -59,6 +59,9 @@ export type StatisticsSubTab =
 export interface Phase4StatisticsScreenProps {
   readonly isDark: boolean;
   readonly onOpenOfficialHistoryOverlay?: () => void;
+  readonly historyRevision?: number;
+  readonly isSyncingCaixa?: boolean;
+  readonly onSyncCaixa?: () => void;
 }
 
 const WINDOW_OPTIONS: ReadonlyArray<{
@@ -149,6 +152,9 @@ const ScientificBox: React.FC<{
 export const Phase4StatisticsScreen: React.FC<Phase4StatisticsScreenProps> = ({
   isDark,
   onOpenOfficialHistoryOverlay,
+  historyRevision = 0,
+  isSyncingCaixa = false,
+  onSyncCaixa,
 }) => {
   const [selectedWindow, setSelectedWindow] = useState<StatisticalWindowParam>('all');
   const [activeSubTab, setActiveSubTab] = useState<StatisticsSubTab>('OVERVIEW_CLASSIFICATION');
@@ -301,7 +307,7 @@ export const Phase4StatisticsScreen: React.FC<Phase4StatisticsScreenProps> = ({
 
   useEffect(() => {
     void loadCoreStatistics(selectedWindow);
-  }, [selectedWindow, loadCoreStatistics]);
+  }, [selectedWindow, historyRevision, loadCoreStatistics]);
 
   useEffect(() => {
     void loadCoOccurrences(
@@ -315,6 +321,7 @@ export const Phase4StatisticsScreen: React.FC<Phase4StatisticsScreenProps> = ({
     coOccurrenceType,
     coOccurrencePage,
     coOccurrenceNumberFilter,
+    historyRevision,
     loadCoOccurrences,
   ]);
 
@@ -443,15 +450,35 @@ export const Phase4StatisticsScreen: React.FC<Phase4StatisticsScreenProps> = ({
               Análise Estatística — Resultados Oficiais CAIXA
             </h2>
             {summaryData.latestContestRecord && (
-              <p className={`text-xs font-mono tabular-nums pt-0.5 ${mutedTextClass}`}>
-                Último concurso: #{summaryData.latestContestRecord.contestNumber} (
-                {summaryData.latestContestRecord.drawDate}) · Dezenas:{' '}
-                <strong className="text-emerald-600 dark:text-emerald-400">
-                  {summaryData.latestContestRecord.numbers
-                    .map((n) => String(n).padStart(2, '0'))
-                    .join(' · ')}
-                </strong>
-              </p>
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <p className={`text-xs font-mono tabular-nums ${mutedTextClass}`}>
+                  Último concurso: #{summaryData.latestContestRecord.contestNumber} (
+                  {summaryData.latestContestRecord.drawDate}) • Dezenas:{' '}
+                  <strong className="text-emerald-600 dark:text-emerald-400">
+                    {summaryData.latestContestRecord.numbers
+                      .map((n) => String(n).padStart(2, '0'))
+                      .join(' • ')}
+                  </strong>
+                </p>
+                {onSyncCaixa && (
+                  <button
+                    type="button"
+                    disabled={isSyncingCaixa}
+                    onClick={onSyncCaixa}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors disabled:opacity-60 cursor-pointer ${
+                      isDark
+                        ? 'bg-slate-950/70 border-emerald-800/60 text-emerald-300 hover:bg-emerald-950/70'
+                        : 'bg-emerald-50/70 border-emerald-200 text-emerald-800 hover:bg-emerald-100'
+                    }`}
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 shrink-0 ${isSyncingCaixa ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{isSyncingCaixa ? 'Sincronizando...' : 'Sincronizar Caixa'}</span>
+                  </button>
+                )}
+              </div>
             )}
             <div className="pt-1">
               <button

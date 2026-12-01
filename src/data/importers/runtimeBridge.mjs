@@ -52,3 +52,6 @@ export const BacktestHistoryRepository = loaded.BacktestHistoryRepository;
 export const BacktestService = loaded.BacktestService;
 export const ProductionReadinessAuditor = loaded.ProductionReadinessAuditor;
 export const FROZEN_ARTIFACT_SHA256_MANIFEST = loaded.FROZEN_ARTIFACT_SHA256_MANIFEST;
+export const CaixaOfficialSyncService = loaded.CaixaOfficialSyncService;
+export const OFFICIAL_CAIXA_MEGASENA_API_URL = loaded.OFFICIAL_CAIXA_MEGASENA_API_URL;
+export const validateCaixaContestPayload = loaded.validateCaixaContestPayload;

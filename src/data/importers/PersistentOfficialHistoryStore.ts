@@ -625,6 +625,130 @@ export class PersistentOfficialHistoryStore {
     }
   }
 
+  public getLatestValidatedContestNumber(): number | null {
+    return this.repository.getLatestValidatedContest()?.contestNumber ?? null;
+  }
+
+  /**
+   * Incorpora atomicamente um lote de novos concursos oficiais já validados (ex.: lacuna buscada
+   * do mais recente para o mais antigo pela CaixaOfficialSyncService), garantindo ordenação
+   * ascendente (#1..#N), zero lacunas, zero duplicidades, escrita atômica e atualização do backup SHA-256.
+   */
+  public applyValidatedContestsBatch(
+    newContests: readonly Contest[],
+    verificationMeta: {
+      readonly verifiedAtUtc: string;
+      readonly remoteLatestContestNumber: number;
+    }
+  ): {
+    readonly totalValidatedContests: number;
+    readonly lastContestNumber: number | null;
+    readonly primaryIntegritySha256: string | null;
+    readonly backupIntegritySha256: string | null;
+  } {
+    if (this.isSyncRunning) {
+      this.recordSyncSecurityAudit(
+        'BLOCKED_CONCURRENT_EXECUTION',
+        'Execução concorrente de atualização do histórico bloqueada por mutex ativo.'
+      );
+      throw new Error('CONCURRENT_SYNC_IN_PROGRESS: Sincronização já está em andamento.');
+    }
+
+    this.isSyncRunning = true;
+    const backupCreated = this.createBackupSnapshot();
+    const previousCount = this.repository.getValidatedContestCount();
+
+    try {
+      const mergedMap = new Map<number, Contest>();
+      for (const existing of this.repository.getValidatedContestsSortedAsc()) {
+        mergedMap.set(existing.contestNumber, existing);
+      }
+
+      for (const candidate of newContests) {
+        const normalized = ensureUnifiedContestSchema(candidate);
+        const validation = ContestPhase3Validator.validateContestStructure(normalized);
+        if (!validation.isValid) {
+          throw new Error(
+            `Concurso #${normalized.contestNumber} inválido na incorporação atômica: ${validation.errors.join('; ')}`
+          );
+        }
+        mergedMap.set(normalized.contestNumber, normalized);
+      }
+
+      const mergedSortedAsc = Array.from(mergedMap.values()).sort(
+        (a, b) => a.contestNumber - b.contestNumber
+      );
+
+      if (mergedSortedAsc.length < previousCount) {
+        throw new Error(
+          'Proteção de integridade acionada: tentativa de reduzir o histórico validado foi bloqueada.'
+        );
+      }
+
+      const seqReport = ContestPhase3Validator.validateHistoricalSequence(mergedSortedAsc, []);
+      if (
+        seqReport.missingContestNumbers.length > 0 ||
+        seqReport.duplicateContestNumbers.length > 0
+      ) {
+        throw new Error(
+          `Inconsistência sequencial detectada após incorporação (lacunas=${seqReport.missingContestNumbers.length}, duplicidades=${seqReport.duplicateContestNumbers.length}).`
+        );
+      }
+
+      const latestRecord = mergedSortedAsc[mergedSortedAsc.length - 1] ?? null;
+      const updatedMetadata: Record<string, unknown> = {
+        ...this.metadataHeader,
+        updatedAt: verificationMeta.verifiedAtUtc,
+        lastSourceVerificationAt: verificationMeta.verifiedAtUtc,
+        totalContests: mergedSortedAsc.length,
+        lastContestNumber: latestRecord?.contestNumber ?? null,
+        lastDrawDate: latestRecord?.drawDate ?? null,
+      };
+
+      this.writeValidatedPayloadAtomically(this.primaryFilePath, mergedSortedAsc, updatedMetadata);
+      this.metadataHeader = updatedMetadata;
+      this.sourceContestsSnapshot = [...mergedSortedAsc];
+      this.repository = new OfficialCaixaContestRepository(mergedSortedAsc);
+      this.caixaSourceReachable = true;
+      this.lastSourceVerificationAtUtc = verificationMeta.verifiedAtUtc;
+      this.lastVerifiedCaixaContestNumber = Math.max(
+        verificationMeta.remoteLatestContestNumber,
+        latestRecord?.contestNumber ?? 0
+      );
+
+      const reloadedPrimary = this.tryReadAndValidateStoreFile(this.primaryFilePath);
+      if (reloadedPrimary.ok) {
+        this.primaryIntegritySha256 = reloadedPrimary.fileSha256;
+      }
+      this.createBackupSnapshot();
+
+      this.recordSyncSecurityAudit(
+        'ALLOWED_INTERNAL_SYNC',
+        `Incorporação atômica concluída: ${newContests.length} concurso(s) adicionado(s), base em #1..#${latestRecord?.contestNumber ?? 0}.`
+      );
+
+      return {
+        totalValidatedContests: mergedSortedAsc.length,
+        lastContestNumber: latestRecord?.contestNumber ?? null,
+        primaryIntegritySha256: this.primaryIntegritySha256,
+        backupIntegritySha256: this.backupIntegritySha256,
+      };
+    } catch (err) {
+      if (backupCreated) {
+        this.restoreFromBackupSnapshot();
+      }
+      const safeMsg = redactSensitiveStrings(
+        err instanceof Error
+          ? err.message
+          : 'Erro durante incorporação atômica; histórico anterior preservado.'
+      );
+      this.recordSyncSecurityAudit('SYNC_FAILED_RESTORED_BACKUP', safeMsg);
+      throw new Error(safeMsg);
+    } finally {
+      this.isSyncRunning = false;
+    }
+  }
+
   public getRepository(): OfficialCaixaContestRepository {
     return this.repository;
   }
@@ -921,3 +1045,8 @@ export {
   ProductionReadinessAuditor,
   FROZEN_ARTIFACT_SHA256_MANIFEST,
 } from '../../security/ProductionReadinessAuditor';
+export {
+  CaixaOfficialSyncService,
+  OFFICIAL_CAIXA_MEGASENA_API_URL,
+  validateCaixaContestPayload,
+} from '../../infrastructure/caixa/CaixaOfficialSyncService';

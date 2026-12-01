@@ -9,6 +9,7 @@
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
+import { RefreshCw } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { HistoricalSyncState, INITIAL_PRODUCT_CONFIG } from './core/AppConfig';
 import {
@@ -71,6 +72,12 @@ export default function App() {
   const [authBusy, setAuthBusy] = useState<boolean>(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [degradedReadinessMessage, setDegradedReadinessMessage] = useState<string | null>(null);
+  const [isSyncingCaixa, setIsSyncingCaixa] = useState<boolean>(false);
+  const [historyRevision, setHistoryRevision] = useState<number>(0);
+  const [caixaSyncFeedback, setCaixaSyncFeedback] = useState<{
+    readonly text: string;
+    readonly isFallback: boolean;
+  } | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -313,7 +320,10 @@ export default function App() {
     setState((prev) => Phase2StateController.handleBackPress(prev).nextState);
   };
 
-  const handleTriggerIncrementalSync = async () => {
+  const handleSyncCaixaOnDemand = useCallback(async () => {
+    if (isSyncingCaixa) return;
+    setIsSyncingCaixa(true);
+    setCaixaSyncFeedback(null);
     setPhase3State((prev) => ({
       ...prev,
       visualState: Phase3HistoryVisualState.SYNC_IN_PROGRESS,
@@ -322,9 +332,45 @@ export default function App() {
     }));
 
     try {
+      let syncMessage = '';
+      let isFallback = false;
+
+      if (firebaseUser) {
+        const syncRes = await fetchWithCombinatorialAuth('/api/lottery/sync-caixa', {
+          expectedUserId: firebaseUser.uid,
+          method: 'POST',
+        });
+        const syncPayload = (await syncRes.json().catch(() => null)) as {
+          readonly error?: string;
+          readonly usedFallbackCache?: boolean;
+          readonly syncResult?: {
+            readonly message?: string;
+            readonly usedFallbackCache?: boolean;
+            readonly newlyImportedCount?: number;
+          };
+        } | null;
+
+        if (!syncRes.ok) {
+          throw new Error(
+            syncPayload?.error || `Falha ao sincronizar com a Caixa (HTTP ${syncRes.status}).`
+          );
+        }
+
+        isFallback = Boolean(
+          syncPayload?.usedFallbackCache ?? syncPayload?.syncResult?.usedFallbackCache
+        );
+        syncMessage =
+          syncPayload?.syncResult?.message ??
+          'Sincronização com a Caixa concluída com sucesso.';
+      } else {
+        isFallback = true;
+        syncMessage =
+          'Base oficial local recarregada. Entre com sua conta Google para consultar novos concursos da Caixa sob demanda.';
+      }
+
       const [summaryRes, recRes] = await Promise.all([
-        fetch('/api/lottery/summary'),
-        fetch('/api/lottery/reconciliation'),
+        fetch('/api/lottery/summary', { cache: 'no-store' }),
+        fetch('/api/lottery/reconciliation', { cache: 'no-store' }),
       ]);
       if (!summaryRes.ok || !recRes.ok) {
         throw new Error(`HTTP ${summaryRes.status} / ${recRes.status}`);
@@ -332,8 +378,9 @@ export default function App() {
       const summaryData = await summaryRes.json();
       const recData = await recRes.json();
       const message =
-        recData?.summaryMessage ??
-        'Reconciliação e integridade do artefato versionado (Opção C) verificadas junto à API Backend.';
+        syncMessage ||
+        recData?.summaryMessage ||
+        'Reconciliação e integridade do histórico verificadas junto à API Backend.';
       const updatedSummary: SystemLotteryDataConfig | null =
         summaryData?.summary ?? phase3State.summary;
       const updatedLatest: Contest | null =
@@ -356,6 +403,11 @@ export default function App() {
         integrityStatus: summaryData?.integrityStatus ?? 'HEALTHY_COMPLETE',
       }));
 
+      setCaixaSyncFeedback({
+        text: message,
+        isFallback,
+      });
+
       await fetchPaginatedPage({
         direction: phase3State.sortDirection,
         page: 1,
@@ -364,17 +416,43 @@ export default function App() {
         filterStartDateIso: phase3State.filterStartDateIso,
         filterEndDateIso: phase3State.filterEndDateIso,
       });
+
+      // Atualiza automaticamente Estatísticas e a conferência de bilhetes em Meus Jogos
+      setHistoryRevision((rev) => rev + 1);
     } catch (err) {
+      const errorMsg =
+        err instanceof Error
+          ? err.message
+          : 'Falha de conexão durante a sincronização com a Caixa.';
+      setCaixaSyncFeedback({
+        text: errorMsg,
+        isFallback: true,
+      });
       setPhase3State((prev) => ({
         ...prev,
-        visualState: Phase3HistoryVisualState.CONNECTION_ERROR,
-        errorMessage:
-          err instanceof Error
-            ? err.message
-            : 'Falha de conexão durante a verificação de reconciliação.',
+        visualState:
+          (prev.summary?.totalValidatedContests ?? 0) > 0
+            ? Phase3HistoryVisualState.AVAILABLE
+            : Phase3HistoryVisualState.CONNECTION_ERROR,
+        errorMessage: errorMsg,
       }));
+    } finally {
+      setIsSyncingCaixa(false);
     }
-  };
+  }, [
+    firebaseUser,
+    isSyncingCaixa,
+    fetchPaginatedPage,
+    phase3State.summary,
+    phase3State.latestValidatedContest,
+    phase3State.sortDirection,
+    phase3State.currentPageResult.pageSize,
+    phase3State.searchContestNumberInput,
+    phase3State.filterStartDateIso,
+    phase3State.filterEndDateIso,
+  ]);
+
+  const handleTriggerIncrementalSync = handleSyncCaixaOnDemand;
 
   const handlePortfolioUpdated = useCallback(
     (summary: {
@@ -410,7 +488,81 @@ export default function App() {
         onOpenArchModal={() => setIsArchModalOpen(true)}
         onOpenExplainableAi={() => handleOpenOverlay(SecondaryOverlayRoute.IA_EXPLICATIVA)}
         onOpenBacktesting={() => handleOpenOverlay(SecondaryOverlayRoute.SIMULACOES)}
+        contestsStatusLabel={
+          phase3State.summary?.totalValidatedContests
+            ? `${phase3State.summary.totalValidatedContests.toLocaleString('pt-BR')} concursos`
+            : '3.080 concursos'
+        }
       />
+
+      {/* Faixa Dinâmica do Último Concurso Sincronizado + Botão Discreto "Sincronizar Caixa" */}
+      {phase3State.latestValidatedContest && (
+        <div className="bg-slate-50/90 dark:bg-[#0E1813]/90 border-b border-slate-200/80 dark:border-emerald-900/40">
+          <div className="max-w-6xl mx-auto px-3.5 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono tabular-nums text-slate-700 dark:text-emerald-100/90">
+              <span>
+                Último concurso:{' '}
+                <strong className="text-emerald-700 dark:text-emerald-300">
+                  #{phase3State.latestValidatedContest.contestNumber}
+                </strong>{' '}
+                ({phase3State.latestValidatedContest.drawDate})
+              </span>
+              <span aria-hidden="true" className="text-slate-400 dark:text-emerald-700">
+                •
+              </span>
+              <span>
+                Dezenas:{' '}
+                <strong className="text-slate-900 dark:text-emerald-200">
+                  {(
+                    phase3State.latestValidatedContest.numbers ??
+                    phase3State.latestValidatedContest.drawnNumbers ??
+                    []
+                  )
+                    .map((n) => String(n).padStart(2, '0'))
+                    .join(' • ')}
+                </strong>
+              </span>
+            </div>
+
+            <button
+              type="button"
+              disabled={isSyncingCaixa}
+              onClick={() => void handleSyncCaixaOnDemand()}
+              aria-label="Sincronizar resultados oficiais da Caixa do mais recente para o mais antigo"
+              className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white dark:bg-[#14201B] hover:bg-emerald-50 dark:hover:bg-emerald-950/70 border border-slate-200 dark:border-emerald-800/60 text-slate-700 dark:text-emerald-200 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors disabled:opacity-60 cursor-pointer shrink-0"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 ${
+                  isSyncingCaixa ? 'animate-spin' : ''
+                }`}
+                aria-hidden="true"
+              />
+              <span>{isSyncingCaixa ? 'Sincronizando...' : 'Sincronizar Caixa'}</span>
+            </button>
+          </div>
+          {caixaSyncFeedback && (
+            <div
+              role="status"
+              aria-live="polite"
+              className={`max-w-6xl mx-auto px-3.5 sm:px-6 pb-2 flex items-center justify-between gap-2 text-[11px] ${
+                caixaSyncFeedback.isFallback
+                  ? 'text-amber-700 dark:text-amber-300'
+                  : 'text-emerald-700 dark:text-emerald-300'
+              }`}
+            >
+              <span>{caixaSyncFeedback.text}</span>
+              <button
+                type="button"
+                onClick={() => setCaixaSyncFeedback(null)}
+                aria-label="Fechar aviso de sincronização"
+                className="underline hover:opacity-80 cursor-pointer shrink-0"
+              >
+                Ocultar
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Indicador Offline Não Bloqueante (Fase 8 PWA) */}
       <OfflineBanner />
@@ -672,6 +824,9 @@ export default function App() {
             {state.selectedBottomTab === MainBottomTab.ESTATISTICAS && (
               <Phase4StatisticsScreen
                 isDark={state.isDarkTheme}
+                historyRevision={historyRevision}
+                isSyncingCaixa={isSyncingCaixa}
+                onSyncCaixa={() => void handleSyncCaixaOnDemand()}
                 onOpenOfficialHistoryOverlay={() =>
                   handleOpenOverlay(SecondaryOverlayRoute.HISTORICO_CONCURSOS)
                 }
@@ -720,6 +875,9 @@ export default function App() {
                 <Phase5MyGamesScreen
                   key={firebaseUser.uid}
                   userId={firebaseUser.uid}
+                  historyRevision={historyRevision}
+                  isSyncingCaixa={isSyncingCaixa}
+                  onSyncCaixa={() => void handleSyncCaixaOnDemand()}
                   onNavigateToGenerate={() => handleSelectTab(MainBottomTab.GERAR_JOGOS)}
                   onPortfolioUpdated={handlePortfolioUpdated}
                 />
