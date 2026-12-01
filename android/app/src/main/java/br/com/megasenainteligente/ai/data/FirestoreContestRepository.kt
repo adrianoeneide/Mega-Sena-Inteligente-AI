@@ -1,5 +1,6 @@
 package br.com.megasenainteligente.ai.data
 
+import br.com.megasenainteligente.ai.BuildConfig
 import br.com.megasenainteligente.ai.core.ValidationStatus
 import br.com.megasenainteligente.ai.domain.Contest
 import br.com.megasenainteligente.ai.domain.ContestPrizeInformation
@@ -114,7 +115,7 @@ fun interface BackendApiHttpClient {
  * - Mantém cache local apenas como recurso auxiliar, identificado explicitamente como parcial se incompleto.
  */
 class ApiContestRepository(
-    private val baseUrl: String = "http://10.0.2.2:3000",
+    private val baseUrl: String = BuildConfig.BACKEND_BASE_URL,
     private val httpClient: BackendApiHttpClient? = null
 ) : OfficialContestRepository {
 

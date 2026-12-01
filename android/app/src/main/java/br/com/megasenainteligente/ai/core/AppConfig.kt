@@ -1,5 +1,7 @@
 package br.com.megasenainteligente.ai.core
 
+import br.com.megasenainteligente.ai.BuildConfig
+
 /**
  * MÓDULO 1: CORE — Configuração Inicial e Controle Monetário em Centavos Inteiros (Long)
  * Proibido uso de Double ou Float para valores financeiros.
@@ -22,6 +24,7 @@ enum class AnalysisWindow { ALL_HISTORY, LAST_50, LAST_100, LAST_200 }
 
 object AppConfig {
     const val APP_NAME = "MEGA SENA INTELIGENTE AI"
+    val BACKEND_BASE_URL: String = BuildConfig.BACKEND_BASE_URL
     const val LOCALE = "pt-BR"
     const val CURRENCY = "BRL"
     const val INITIAL_BUDGET_CENTS: Long = 3000L // R$ 30,00 em centavos inteiros por concurso

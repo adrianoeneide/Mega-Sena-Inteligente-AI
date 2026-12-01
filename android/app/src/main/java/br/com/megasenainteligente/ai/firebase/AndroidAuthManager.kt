@@ -59,11 +59,11 @@ sealed interface AndroidAuthSessionState {
 }
 
 class AndroidAuthManager(
-    private val firebaseAuth: FirebaseAuth = Firebase.auth,
+    private val firebaseAuth: FirebaseAuth? = runCatching { Firebase.auth }.getOrNull(),
     private val serverWebClientId: String
 ) {
     private val _sessionState = MutableStateFlow<AndroidAuthSessionState>(
-        evaluateCurrentUser(firebaseAuth.currentUser)
+        evaluateCurrentUser(firebaseAuth?.currentUser)
     )
     val sessionState: StateFlow<AndroidAuthSessionState> = _sessionState.asStateFlow()
 
@@ -74,16 +74,31 @@ class AndroidAuthManager(
     }
 
     fun observeAuthState(): Flow<AndroidAuthSessionState> = callbackFlow {
+        val authInstance = firebaseAuth
+        if (authInstance == null) {
+            trySend(AndroidAuthSessionState.Unauthenticated)
+            awaitClose { }
+            return@callbackFlow
+        }
         val listener = FirebaseAuth.AuthStateListener { auth ->
             val updatedState = evaluateCurrentUser(auth.currentUser)
             _sessionState.value = updatedState
             trySend(updatedState)
         }
-        firebaseAuth.addAuthStateListener(listener)
-        awaitClose { firebaseAuth.removeAuthStateListener(listener) }
+        authInstance.addAuthStateListener(listener)
+        awaitClose { authInstance.removeAuthStateListener(listener) }
     }
 
     suspend fun signInWithGoogleCredentialManager(activityContext: Context): AndroidAuthSessionState {
+        val authInstance = firebaseAuth
+        if (authInstance == null) {
+            val err = AndroidAuthSessionState.Error(
+                "Firebase não inicializado neste APK: adicione google-services.json (ou secret ANDROID_GOOGLE_SERVICES_JSON_BASE64 no GitHub Actions) para habilitar o login Google/Firebase."
+            )
+            _sessionState.value = err
+            return err
+        }
+
         _sessionState.value = AndroidAuthSessionState.Authenticating
         val credentialManager = CredentialManager.create(activityContext)
 
@@ -125,7 +140,7 @@ class AndroidAuthManager(
             }
 
             val firebaseCredential = GoogleAuthProvider.getCredential(idToken, null)
-            val authResult = firebaseAuth.signInWithCredential(firebaseCredential).await()
+            val authResult = authInstance.signInWithCredential(firebaseCredential).await()
             val verifiedState = validateAuthenticatedFirebaseUser(authResult.user)
             _sessionState.value = verifiedState
             verifiedState
@@ -147,7 +162,7 @@ class AndroidAuthManager(
     }
 
     suspend fun signOutAndClearCredentials(context: Context) {
-        firebaseAuth.signOut()
+        firebaseAuth?.signOut()
         try {
             val credentialManager = CredentialManager.create(context)
             credentialManager.clearCredentialState(ClearCredentialStateRequest())

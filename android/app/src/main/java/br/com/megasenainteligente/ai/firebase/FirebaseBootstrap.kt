@@ -37,11 +37,13 @@ object FirebaseBootstrap {
     @Volatile
     private var isInitialized = false
 
-    fun initialize(context: Context, isDebugBuild: Boolean): FirebaseAppCheck {
+    fun initialize(context: Context, isDebugBuild: Boolean): FirebaseAppCheck? {
         if (!isInitialized) {
             synchronized(this) {
                 if (!isInitialized) {
-                    FirebaseApp.initializeApp(context)
+                    FirebaseApp.getApps(context).firstOrNull()
+                        ?: FirebaseApp.initializeApp(context)
+                        ?: return null
                     val appCheck = Firebase.appCheck
                     val providerFactory = if (isDebugBuild) {
                         DebugAppCheckProviderFactory.getInstance()
@@ -56,7 +58,7 @@ object FirebaseBootstrap {
                 }
             }
         }
-        return Firebase.appCheck
+        return runCatching { Firebase.appCheck }.getOrNull()
     }
 
     fun getFirestoreInstance(): FirebaseFirestore {

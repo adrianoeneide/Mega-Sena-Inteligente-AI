@@ -1,0 +1,92 @@
+name: Android APK — Mega Sena Inteligente AI
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    name: Compilar e Publicar APK Android (Debug)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Configurar Java JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Configurar Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Configurar Gradle 8.11.1 e cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Instalar dependências Node.js
+        run: npm install --legacy-peer-deps
+
+      - name: Gerar build web de produção
+        run: npm run build
+
+      - name: Sincronizar Capacitor (quando aplicável)
+        run: |
+          if [ -f "capacitor.config.ts" ] || [ -f "capacitor.config.json" ]; then
+            npx cap sync android
+          else
+            echo "Projeto Android nativo (Kotlin + Jetpack Compose) detectado em android/ — etapa Capacitor ignorada."
+          fi
+
+      - name: Injetar google-services.json (opcional via GitHub Secret)
+        env:
+          ANDROID_GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.ANDROID_GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          if [ -n "$ANDROID_GOOGLE_SERVICES_JSON_BASE64" ]; then
+            printf '%s' "$ANDROID_GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > android/app/google-services.json
+            echo "google-services.json injetado a partir do Secret ANDROID_GOOGLE_SERVICES_JSON_BASE64."
+          else
+            echo "Aviso: Secret ANDROID_GOOGLE_SERVICES_JSON_BASE64 não configurado; compilando APK debug com plugin google-services desabilitado condicionalmente."
+          fi
+
+      - name: Garantir Gradle Wrapper executável (android/gradlew)
+        working-directory: android
+        run: |
+          if [ ! -f "./gradlew" ] || [ ! -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
+            gradle wrapper --gradle-version 8.11.1 --distribution-type bin
+          fi
+          chmod +x ./gradlew
+
+      - name: Compilar APK Android Debug (./gradlew assembleDebug)
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Verificar APK gerado e calcular SHA-256
+        run: |
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "Erro: APK não encontrado em $APK_PATH"
+            exit 1
+          fi
+          ls -lh "$APK_PATH"
+          sha256sum "$APK_PATH"
+
+      - name: Publicar APK na seção Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mega-sena-inteligente-ai-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+          if-no-files-found: error

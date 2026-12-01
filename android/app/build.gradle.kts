@@ -2,7 +2,12 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
-    id("com.google.gms.google-services")
+}
+
+// Aplica Google Services automaticamente quando android/app/google-services.json estiver presente
+// (ex.: injetado via Secret ANDROID_GOOGLE_SERVICES_JSON_BASE64 no GitHub Actions ou localmente).
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
 }
 
 android {
@@ -17,6 +22,12 @@ android {
         versionName = "1.2.0-fase1.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
+        // URL pública de produção do backend para chamadas /api/* e troca de sessão Firebase
+        buildConfigField(
+            "String",
+            "BACKEND_BASE_URL",
+            "\"https://mega-sena-inteligente-ai.ai.studio\""
+        )
         // OAuth 2.0 Web Client ID do projeto Firebase (affable-keep-6c70r) usado pelo Credential Manager
         buildConfigField(
             "String",
