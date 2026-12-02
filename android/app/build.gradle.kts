@@ -92,9 +92,9 @@ dependencies {
     implementation("androidx.credentials:credentials-play-services-auth:1.5.0")
     implementation("com.google.android.libraries.identity.googleid:googleid:1.1.1")
 
-    // Firebase BoM 35.1.0 (Versão estável atual conforme https://firebase.google.com/docs/android/setup)
-    // Compatível com Kotlin 2.1.0, AGP 8.8.0, compileSdk 35 e Java 17.
-    val firebaseBom = platform("com.google.firebase:firebase-bom:35.1.0")
+    // Firebase BoM 34.12.0 — última série com metadados Kotlin 2.1.0 em todos os módulos (incluindo firebase-auth:24.0.1),
+    // garantindo 100% de compatibilidade com Kotlin 2.1.0, AGP 8.8.0, compileSdk 35 e Java 17.
+    val firebaseBom = platform("com.google.firebase:firebase-bom:34.12.0")
     implementation(firebaseBom)
     implementation("com.google.firebase:firebase-auth")
     implementation("com.google.firebase:firebase-firestore")

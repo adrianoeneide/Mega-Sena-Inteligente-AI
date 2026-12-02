@@ -109,7 +109,7 @@ fun interface BackendApiHttpClient {
 
 /**
  * Implementação Oficial da Fase 3.1.1 (`ApiContestRepository`):
- * Consome o backend (`/api/lottery/*`) como fonte única do histórico oficial validado.
+ * Consome o backend (`/api/lottery/...`) como fonte única do histórico oficial validado.
  * - Não depende de gravação administrativa no Firestore.
  * - Não exige FIREBASE_SERVICE_ACCOUNT_JSON nem GOOGLE_APPLICATION_CREDENTIALS.
  * - Mantém cache local apenas como recurso auxiliar, identificado explicitamente como parcial se incompleto.
