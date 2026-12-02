@@ -69,9 +69,21 @@ class AndroidAuthManager(
     )
     val sessionState: StateFlow<AndroidAuthSessionState> = _sessionState.asStateFlow()
 
+    val isFirebaseConfigured: Boolean
+        get() = firebaseAuth != null
+
     init {
         require(isValidServerClientId(serverWebClientId)) {
             "Server Client ID OAuth 2.0 inválido para Google Credential Manager."
+        }
+    }
+
+    suspend fun getCurrentFirebaseIdToken(forceRefresh: Boolean = false): String? {
+        val currentUser = firebaseAuth?.currentUser ?: return null
+        return try {
+            currentUser.getIdToken(forceRefresh).await().token
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -147,15 +159,25 @@ class AndroidAuthManager(
             _sessionState.value = verifiedState
             verifiedState
         } catch (e: GetCredentialException) {
+            val rawMsg = e.message.orEmpty()
+            val developerErrorHint = if (
+                rawMsg.contains("10") ||
+                rawMsg.contains("DEVELOPER_ERROR", ignoreCase = true) ||
+                rawMsg.contains("NoCredential", ignoreCase = true)
+            ) {
+                " Copie o SHA-1 e SHA-256 exibidos abaixo e registre o pacote br.com.megasenainteligente.ai no Firebase Console (affable-keep-6c70r)."
+            } else {
+                ""
+            }
             val err = AndroidAuthSessionState.Error(
-                "Credential Manager falhou (verifique SHA-1/SHA-256 e registro do pacote no Firebase Console): ${e.message}",
+                "Falha no Google Credential Manager: ${rawMsg.ifBlank { e::class.java.simpleName }}.$developerErrorHint",
                 e
             )
             _sessionState.value = err
             err
         } catch (e: Exception) {
             val err = AndroidAuthSessionState.Error(
-                "Falha na autenticação Firebase Android: ${e.message}",
+                "Falha na autenticação Firebase Android: ${e.message ?: e::class.java.simpleName}",
                 e
             )
             _sessionState.value = err
@@ -208,6 +230,28 @@ class AndroidAuthManager(
         fun isValidPackageName(pkg: String): Boolean = pkg == EXPECTED_PACKAGE_NAME
         fun isValidSha1Fingerprint(fingerprint: String): Boolean = SHA1_REGEX.matches(fingerprint)
         fun isValidSha256Fingerprint(fingerprint: String): Boolean = SHA256_REGEX.matches(fingerprint)
+
+        /**
+         * Resolve o default_web_client_id gerado pelo plugin google-services (a partir de google-services.json)
+         * e utiliza como fallback determinístico o Web Client ID oficial do projeto (firebase-applet-config.json).
+         */
+        fun resolveWebClientId(context: Context, fallbackClientId: String): String {
+            return try {
+                val resId = context.resources.getIdentifier(
+                    "default_web_client_id",
+                    "string",
+                    context.packageName
+                )
+                if (resId != 0) {
+                    val value = context.getString(resId).trim()
+                    if (isValidServerClientId(value)) value else fallbackClientId
+                } else {
+                    fallbackClientId
+                }
+            } catch (_: Throwable) {
+                fallbackClientId
+            }
+        }
 
         fun generateCryptographicNonce(): String {
             val randomBytes = ByteArray(32)

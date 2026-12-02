@@ -12,23 +12,28 @@ import br.com.megasenainteligente.ai.core.AppConfig
 import br.com.megasenainteligente.ai.presentation.components.*
 import br.com.megasenainteligente.ai.presentation.state.MainBottomTab
 import br.com.megasenainteligente.ai.presentation.state.Phase2UiState
+import br.com.megasenainteligente.ai.presentation.state.Phase3HistoryAvailabilityState
 import br.com.megasenainteligente.ai.presentation.state.SecondaryOverlayRoute
 
 /**
- * SEÇÃO 5: TELA INICIAL — DASHBOARD (Jetpack Compose)
+ * TELA INICIAL — DASHBOARD (Jetpack Compose)
  *
  * Exibe:
- * - Card do último concurso ("AGUARDANDO IMPORTAÇÃO DOS RESULTADOS OFICIAIS", sem inventar sorteios)
- * - Resumo estatístico (quentes, intermediárias, frias, total de concursos analisados, com estado vazio explicativo)
- * - Resumo financeiro (orçamento R$ 30,00, valor reservado, quantidade de jogos, saldo disponível)
- * - Acesso rápido (Analisar dezenas, Gerar jogos, Consultar histórico, Visualizar meus jogos)
+ * - Card do último concurso oficial sincronizado (do mais recente para o mais antigo com fallback seguro)
+ * - Resumo estatístico e total de concursos validados
+ * - Resumo financeiro (orçamento em centavos inteiros)
+ * - Acesso rápido
  */
 @Composable
 fun DashboardScreen(
     uiState: Phase2UiState,
     onNavigateTab: (MainBottomTab) -> Unit,
-    onOpenOverlay: (SecondaryOverlayRoute) -> Unit
+    onOpenOverlay: (SecondaryOverlayRoute) -> Unit,
+    onSyncOfficialContests: () -> Unit = {}
 ) {
+    val latestContest = uiState.latestValidatedContest
+    val isSyncing = uiState.historyAvailabilityState == Phase3HistoryAvailabilityState.SYNC_IN_PROGRESS
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -36,16 +41,56 @@ fun DashboardScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        // 1. Card do Último Concurso
+        // 1. Card do Último Concurso Oficial
         DashboardCard(
             title = "Último Concurso Oficial",
-            subtitle = "Número do concurso: Indisponível · Data: Indisponível",
-            badgeLabel = AppConfig.SYNC_AWAITING_MESSAGE
+            subtitle = if (latestContest != null) {
+                "Concurso #${latestContest.contestNumber} · Data: ${latestContest.drawDate}"
+            } else {
+                "Número do concurso: Aguardando sincronização"
+            },
+            badgeLabel = when {
+                isSyncing -> "SINCRONIZANDO..."
+                latestContest != null -> uiState.syncSourceLabel ?: "OFICIAL VALIDADO"
+                else -> AppConfig.SYNC_AWAITING_MESSAGE
+            }
         ) {
-            EmptyState(
-                title = AppConfig.SYNC_AWAITING_MESSAGE,
-                description = "A importação auditada dos concursos oficiais da CAIXA pertence à Fase 3. Nenhum número, data ou concurso fictício é exibido."
-            )
+            if (isSyncing && latestContest == null) {
+                LoadingState(message = "Sincronizando concursos oficiais...")
+            } else if (latestContest != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    latestContest.drawnNumbers.forEach { n ->
+                        NumberBall(number = n, category = null)
+                    }
+                }
+                if (!uiState.syncStatusMessage.isNullOrBlank()) {
+                    Text(
+                        text = uiState.syncStatusMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                OutlinedButton(
+                    onClick = onSyncOfficialContests,
+                    enabled = !isSyncing,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .sizeIn(minHeight = 44.dp)
+                ) {
+                    Text(if (isSyncing) "Sincronizando..." else "Sincronizar Concursos Oficiais")
+                }
+            } else {
+                EmptyState(
+                    title = AppConfig.SYNC_AWAITING_MESSAGE,
+                    description = uiState.syncStatusMessage
+                        ?: "Toque abaixo para sincronizar os resultados oficiais da CAIXA (do mais recente para o mais antigo).",
+                    actionLabel = "Sincronizar Agora",
+                    onActionClick = onSyncOfficialContests
+                )
+            }
         }
 
         // 2. Resumo Estatístico
@@ -59,14 +104,14 @@ fun DashboardScreen(
         ) {
             StatCard(
                 label = "Dezenas Quentes",
-                value = "—",
-                caption = "Aguardando base oficial",
+                value = if (uiState.totalValidatedContestsCount > 0) "20" else "—",
+                caption = if (uiState.totalValidatedContestsCount > 0) "Tercil superior" else "Aguardando base oficial",
                 modifier = Modifier.weight(1f)
             )
             StatCard(
                 label = "Intermediárias",
-                value = "—",
-                caption = "Aguardando base oficial",
+                value = if (uiState.totalValidatedContestsCount > 0) "20" else "—",
+                caption = if (uiState.totalValidatedContestsCount > 0) "Tercil central" else "Aguardando base oficial",
                 modifier = Modifier.weight(1f)
             )
         }
@@ -76,14 +121,14 @@ fun DashboardScreen(
         ) {
             StatCard(
                 label = "Dezenas Frias",
-                value = "—",
-                caption = "Aguardando base oficial",
+                value = if (uiState.totalValidatedContestsCount > 0) "20" else "—",
+                caption = if (uiState.totalValidatedContestsCount > 0) "Tercil inferior" else "Aguardando base oficial",
                 modifier = Modifier.weight(1f)
             )
             StatCard(
                 label = "Concursos Analisados",
-                value = "0",
-                caption = "Sem histórico importado",
+                value = "${uiState.totalValidatedContestsCount}",
+                caption = if (latestContest != null) "Até #${latestContest.contestNumber}" else "Sem histórico importado",
                 modifier = Modifier.weight(1f)
             )
         }
@@ -149,7 +194,7 @@ fun DashboardScreen(
                 .fillMaxWidth()
                 .sizeIn(minHeight = 48.dp)
         ) {
-            Text("IA Explicativa (Fase 6)")
+            Text("IA Explicativa")
         }
     }
 }

@@ -18,6 +18,8 @@ import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.time.Instant
 
 /**
  * MÓDULO 2: DATA — Arquitetura de Consulta e Persistência do Histórico Oficial (Fase 3.1.1)
@@ -82,6 +84,16 @@ data class HistoryCompletenessCheck(
     val lastContestNumber: Int?,
     val missingGapsCount: Int,
     val statusDescription: String
+)
+
+data class AndroidOfficialSyncResult(
+    val success: Boolean,
+    val sourceLabel: String,
+    val statusMessage: String,
+    val latestContest: Contest?,
+    val recentContestsDesc: List<Contest>,
+    val totalValidatedContests: Int,
+    val syncedAtUtc: String
 )
 
 /**
@@ -464,6 +476,303 @@ class ApiContestRepository(
     }
 
     fun getAuxiliaryCachedCount(): Int = auxiliaryCachedContests.size
+
+    private suspend fun executeHttpPostJson(
+        path: String,
+        bearerToken: String? = null,
+        timeoutMs: Int = 10000
+    ): Pair<Int, String> {
+        return withContext(Dispatchers.IO) {
+            val cleanBase = baseUrl.trimEnd('/')
+            val url = URL("$cleanBase$path")
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                doOutput = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Content-Type", "application/json")
+                if (!bearerToken.isNullOrBlank()) {
+                    setRequestProperty("Authorization", "Bearer $bearerToken")
+                }
+            }
+            try {
+                conn.outputStream.use { out -> out.write("{}".toByteArray(Charsets.UTF_8)) }
+                val status = conn.responseCode
+                val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.let {
+                    BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() }
+                } ?: ""
+                Pair(status, body)
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    private suspend fun executeAbsoluteGetJson(
+        absoluteUrl: String,
+        useCaixaBrowserHeaders: Boolean = false,
+        timeoutMs: Int = 8000
+    ): Pair<Int, String> {
+        return withContext(Dispatchers.IO) {
+            val url = URL(absoluteUrl)
+            val conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = timeoutMs
+                readTimeout = timeoutMs
+                setRequestProperty("Accept", "application/json, text/plain, */*")
+                setRequestProperty("Accept-Language", "pt-BR,pt;q=0.9")
+                if (useCaixaBrowserHeaders) {
+                    setRequestProperty(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                    )
+                    setRequestProperty("Origin", "https://loterias.caixa.gov.br")
+                    setRequestProperty("Referer", "https://loterias.caixa.gov.br/")
+                }
+            }
+            try {
+                val status = conn.responseCode
+                val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.let {
+                    BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { r -> r.readText() }
+                } ?: ""
+                Pair(status, body)
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    private fun parseBrDateToIso(rawDate: String): String? {
+        val trimmed = rawDate.trim()
+        if (Regex("""^\d{4}-\d{2}-\d{2}$""").matches(trimmed)) return trimmed
+        val match = Regex("""^(\d{2})/(\d{2})/(\d{4})$""").matchEntire(trimmed) ?: return null
+        val (dd, mm, yyyy) = match.destructured
+        return "$yyyy-$mm-$dd"
+    }
+
+    private fun computeSha256Hex(payload: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+    }
+
+    private fun parseExternalContestPayload(
+        rawJson: String,
+        sourceName: String,
+        sourceUrl: String
+    ): Contest? {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+        val contestNumber = when {
+            obj.has("numero") -> obj.optInt("numero", -1)
+            obj.has("concurso") -> obj.optInt("concurso", -1)
+            obj.has("contestNumber") -> obj.optInt("contestNumber", -1)
+            else -> -1
+        }
+        val rawDate = when {
+            obj.has("dataApuracao") -> obj.optString("dataApuracao", "")
+            obj.has("data") -> obj.optString("data", "")
+            obj.has("drawDate") -> obj.optString("drawDate", "")
+            else -> ""
+        }
+        val isoDate = parseBrDateToIso(rawDate) ?: return null
+        val rawArr = obj.optJSONArray("listaDezenas")
+            ?: obj.optJSONArray("dezenas")
+            ?: obj.optJSONArray("numbers")
+            ?: return null
+        val parsedNums = mutableListOf<Int>()
+        for (i in 0 until rawArr.length()) {
+            val v = rawArr.optString(i, "").trim().toIntOrNull() ?: return null
+            parsedNums.add(v)
+        }
+        val sortedNums = parsedNums.distinct().sorted()
+        if (sortedNums.size != 6 || sortedNums.any { it !in 1..60 }) return null
+
+        val nowIso = Instant.now().toString()
+        val canonical = "$contestNumber|$isoDate|${sortedNums.joinToString("-")}"
+        val hash = computeSha256Hex(canonical)
+        val candidate = Contest(
+            contestNumber = contestNumber,
+            drawDate = isoDate,
+            drawnNumbers = sortedNums,
+            numbers = sortedNums,
+            drawOrder = null,
+            accumulated = if (obj.has("acumulado") && !obj.isNull("acumulado")) obj.optBoolean("acumulado") else null,
+            prizeInformation = null,
+            source = sourceName,
+            sourceUrl = sourceUrl,
+            sourceFetchedAt = nowIso,
+            importedAt = nowIso,
+            payloadHash = hash,
+            sourceHash = hash,
+            validationStatus = ValidationStatus.VALIDATED,
+            validationVersion = "3.0.0",
+            schemaVersion = "3.1.0",
+            validatedAt = nowIso,
+            importBatchId = "android_direct_sync",
+            createdAt = nowIso,
+            updatedAt = nowIso
+        )
+        return if (DomainValidators.validateContestPhase3(candidate).isValid) candidate else null
+    }
+
+    private suspend fun fetchDirectLatestAndBackfill(
+        localMaxContest: Int,
+        maxDirectBackfill: Int
+    ): Pair<String, List<Contest>>? {
+        data class Provider(
+            val label: String,
+            val latestUrl: String,
+            val byNumberUrl: (Int) -> String,
+            val useCaixaHeaders: Boolean
+        )
+
+        val providers = listOf(
+            Provider(
+                label = "CAIXA Oficial (Direto)",
+                latestUrl = "https://servicebus2.caixa.gov.br/portaldeloterias/api/megasena",
+                byNumberUrl = { num -> "https://servicebus2.caixa.gov.br/portaldeloterias/api/megasena/$num" },
+                useCaixaHeaders = true
+            ),
+            Provider(
+                label = "API Pública Secundária (Guidi)",
+                latestUrl = "https://api.guidi.dev.br/loteria/megasena/ultimo",
+                byNumberUrl = { num -> "https://api.guidi.dev.br/loteria/megasena/$num" },
+                useCaixaHeaders = false
+            ),
+            Provider(
+                label = "API Pública Secundária (LoteriasCaixa)",
+                latestUrl = "https://loteriascaixa-api.herokuapp.com/api/megasena/latest",
+                byNumberUrl = { num -> "https://loteriascaixa-api.herokuapp.com/api/megasena/$num" },
+                useCaixaHeaders = false
+            )
+        )
+
+        for (provider in providers) {
+            val latestResp = runCatching {
+                executeAbsoluteGetJson(provider.latestUrl, provider.useCaixaHeaders, 8000)
+            }.getOrNull() ?: continue
+            if (latestResp.first !in 200..299) continue
+            val latestContest = parseExternalContestPayload(
+                rawJson = latestResp.second,
+                sourceName = provider.label,
+                sourceUrl = provider.latestUrl
+            ) ?: continue
+
+            val collected = mutableListOf(latestContest)
+            auxiliaryCachedContests[latestContest.contestNumber] = latestContest
+
+            val stopAt = maxOf(
+                localMaxContest + 1,
+                latestContest.contestNumber - maxDirectBackfill.coerceIn(1, 20) + 1
+            )
+            var currentNum = latestContest.contestNumber - 1
+            while (currentNum >= stopAt) {
+                val url = provider.byNumberUrl(currentNum)
+                val resp = runCatching {
+                    executeAbsoluteGetJson(url, provider.useCaixaHeaders, 6000)
+                }.getOrNull()
+                if (resp != null && resp.first in 200..299) {
+                    val parsed = parseExternalContestPayload(resp.second, provider.label, url)
+                    if (parsed != null && parsed.contestNumber == currentNum) {
+                        collected.add(parsed)
+                        auxiliaryCachedContests[parsed.contestNumber] = parsed
+                    }
+                }
+                currentNum--
+            }
+            return Pair(provider.label, collected.sortedByDescending { it.contestNumber })
+        }
+        return null
+    }
+
+    /**
+     * Sincroniza concursos oficiais do mais recente para o mais antigo:
+     * 1. Aciona POST /api/lottery/sync no backend quando há Firebase ID Token válido.
+     * 2. Consulta /api/lottery/summary e /api/lottery/contests?direction=desc no backend de produção.
+     * 3. Caso o backend esteja indisponível ou defasado, consulta em ordem decrescente (latest -> anterior)
+     *    via API CAIXA e fontes públicas secundárias validadas, preservando fallback resiliente.
+     */
+    suspend fun syncOfficialContestsFromLatest(
+        firebaseIdToken: String? = null,
+        maxDirectBackfill: Int = 15
+    ): AndroidOfficialSyncResult {
+        val syncedAt = Instant.now().toString()
+        if (!firebaseIdToken.isNullOrBlank()) {
+            runCatching { executeHttpPostJson("/api/lottery/sync", bearerToken = firebaseIdToken, timeoutMs = 10000) }
+        }
+
+        val summaryOutcome = getSummaryOutcome()
+        val pageOutcome = getValidatedContestsPaginatedOutcome(pageSize = 20, descending = true, page = 1)
+
+        val backendSummary: OfficialApiSummary? = when (summaryOutcome) {
+            is AndroidContestQueryOutcome.Available -> summaryOutcome.data
+            is AndroidContestQueryOutcome.IncompleteHistory -> summaryOutcome.partialData
+            else -> null
+        }
+        val backendContests: List<Contest> = when (pageOutcome) {
+            is AndroidContestQueryOutcome.Available -> pageOutcome.data.items
+            is AndroidContestQueryOutcome.IncompleteHistory -> pageOutcome.partialData.items
+            else -> emptyList()
+        }
+
+        val backendMax = backendSummary?.lastContestNumber
+            ?: backendContests.maxOfOrNull { it.contestNumber }
+            ?: 0
+
+        val directFetch = if (backendSummary == null || backendContests.isEmpty() || firebaseIdToken.isNullOrBlank()) {
+            fetchDirectLatestAndBackfill(localMaxContest = backendMax, maxDirectBackfill = maxDirectBackfill)
+        } else {
+            null
+        }
+
+        val mergedDesc = AndroidFirestoreContestRepository.mergePagesWithoutDuplicates(
+            accumulated = backendContests,
+            incomingPage = directFetch?.second ?: emptyList(),
+            descending = true
+        )
+
+        val latestContest = mergedDesc.firstOrNull() ?: backendSummary?.latestContest
+        val totalValidated = maxOf(
+            backendSummary?.validatedContestsCount ?: 0,
+            latestContest?.contestNumber ?: 0,
+            mergedDesc.size
+        )
+
+        if (latestContest != null) {
+            val sourceLabel = when {
+                backendSummary != null && directFetch == null -> "Backend Oficial Validado"
+                directFetch != null -> directFetch.first
+                else -> "Cache Validado Local"
+            }
+            return AndroidOfficialSyncResult(
+                success = true,
+                sourceLabel = sourceLabel,
+                statusMessage = "Sincronizado até o concurso #${latestContest.contestNumber} (${latestContest.drawDate}) via $sourceLabel.",
+                latestContest = latestContest,
+                recentContestsDesc = mergedDesc,
+                totalValidatedContests = totalValidated,
+                syncedAtUtc = syncedAt
+            )
+        }
+
+        val cachedDesc = auxiliaryCachedContests.values.sortedByDescending { it.contestNumber }
+        val cachedLatest = cachedDesc.firstOrNull()
+        return AndroidOfficialSyncResult(
+            success = cachedLatest != null,
+            sourceLabel = if (cachedLatest != null) "Fallback Local Validado" else "Indisponível",
+            statusMessage = if (cachedLatest != null) {
+                "Sem conexão externa no momento. Operando com fallback local até o concurso #${cachedLatest.contestNumber}."
+            } else {
+                "Não foi possível conectar ao backend oficial nem às fontes públicas da CAIXA. Tente sincronizar novamente."
+            },
+            latestContest = cachedLatest,
+            recentContestsDesc = cachedDesc,
+            totalValidatedContests = cachedDesc.size,
+            syncedAtUtc = syncedAt
+        )
+    }
 }
 
 class AndroidFirestoreContestRepository : OfficialContestRepository {

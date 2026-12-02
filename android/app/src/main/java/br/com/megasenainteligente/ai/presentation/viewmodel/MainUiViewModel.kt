@@ -1,13 +1,16 @@
 package br.com.megasenainteligente.ai.presentation.viewmodel
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import br.com.megasenainteligente.ai.core.AnalysisWindow
 import br.com.megasenainteligente.ai.core.AppConfig
+import br.com.megasenainteligente.ai.data.ApiContestRepository
 import br.com.megasenainteligente.ai.domain.DomainValidators
 import br.com.megasenainteligente.ai.domain.ExplainableAiEnginePhase6Kt
 import br.com.megasenainteligente.ai.presentation.state.AiAdvisoryHistoryItem
 import br.com.megasenainteligente.ai.presentation.state.MainBottomTab
 import br.com.megasenainteligente.ai.presentation.state.Phase2UiState
+import br.com.megasenainteligente.ai.presentation.state.Phase3HistoryAvailabilityState
 import br.com.megasenainteligente.ai.presentation.state.SavedDemoGameItem
 import br.com.megasenainteligente.ai.presentation.state.ScreenViewStateMode
 import br.com.megasenainteligente.ai.presentation.state.SecondaryOverlayRoute
@@ -15,6 +18,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 
 /**
  * MÓDULO 4: PRESENTATION / VIEWMODEL — Gerenciamento de Estado Imutável via StateFlow (Fase 2/10)
@@ -27,10 +31,51 @@ import kotlinx.coroutines.flow.update
  * - Alternância de Tema Escuro (Principal) e Tema Claro (Preparado)
  * - Controle explícito de estados de visualização (Conteúdo, Vazio, Carregamento, Erro)
  */
-class MainUiViewModel : ViewModel() {
+class MainUiViewModel(
+    private val contestRepository: ApiContestRepository = ApiContestRepository()
+) : ViewModel() {
 
     private val _uiState = MutableStateFlow(Phase2UiState())
     val uiState: StateFlow<Phase2UiState> = _uiState.asStateFlow()
+
+    fun syncOfficialContests(firebaseIdTokenProvider: (suspend () -> String?)? = null) {
+        if (_uiState.value.historyAvailabilityState == Phase3HistoryAvailabilityState.SYNC_IN_PROGRESS) {
+            return
+        }
+        _uiState.update {
+            it.copy(
+                historyAvailabilityState = Phase3HistoryAvailabilityState.SYNC_IN_PROGRESS,
+                syncStatusMessage = "Sincronizando concursos oficiais (do mais recente para o mais antigo)..."
+            )
+        }
+        viewModelScope.launch {
+            val token = runCatching { firebaseIdTokenProvider?.invoke() }.getOrNull()
+            val result = contestRepository.syncOfficialContestsFromLatest(firebaseIdToken = token)
+            _uiState.update { current ->
+                current.copy(
+                    historyAvailabilityState = if (result.success) {
+                        Phase3HistoryAvailabilityState.AVAILABLE
+                    } else {
+                        Phase3HistoryAvailabilityState.CONNECTION_ERROR
+                    },
+                    latestValidatedContest = result.latestContest ?: current.latestValidatedContest,
+                    totalValidatedContestsCount = if (result.totalValidatedContests > 0) {
+                        result.totalValidatedContests
+                    } else {
+                        current.totalValidatedContestsCount
+                    },
+                    lastOfficialSyncTimestamp = result.syncedAtUtc,
+                    syncStatusMessage = result.statusMessage,
+                    syncSourceLabel = result.sourceLabel,
+                    paginatedHistoryContests = if (result.recentContestsDesc.isNotEmpty()) {
+                        result.recentContestsDesc
+                    } else {
+                        current.paginatedHistoryContests
+                    }
+                )
+            }
+        }
+    }
 
     fun selectBottomTab(tab: MainBottomTab) {
         _uiState.update { current ->

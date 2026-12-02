@@ -4,34 +4,64 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
-import androidx.compose.runtime.Composable
+import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import br.com.megasenainteligente.ai.BuildConfig
 import br.com.megasenainteligente.ai.core.MonetaryCents
+import br.com.megasenainteligente.ai.firebase.AndroidAuthSessionState
+import br.com.megasenainteligente.ai.firebase.AppSigningCertificateInfo
 import br.com.megasenainteligente.ai.presentation.components.*
 import br.com.megasenainteligente.ai.presentation.state.Phase2UiState
 
 /**
- * SEÇÃO 10: TELA DE CONFIGURAÇÕES (Jetpack Compose)
+ * TELA DE CONFIGURAÇÕES (Jetpack Compose)
  *
  * Contém:
- * - Perfil
- * - Preferências visuais e Tema Claro/Escuro (Escuro como principal)
- * - Orçamento padrão
- * - Preferências de geração
+ * - Perfil do Usuário conectado ao fluxo real de FirebaseAuth / Google Credential Manager
+ * - Diagnóstico de Assinatura SHA-1 / SHA-256 em tempo de execução com botões de copiar
+ * - Preferências visuais e Tema Claro/Escuro
+ * - Orçamento padrão e preferências de geração
  * - Privacidade e segurança
- * - Sobre o aplicativo e Versão do aplicativo
- * - Opção de sair da conta preparada para integração posterior com ConfirmationDialog
+ * - Sobre o aplicativo e versão real do APK
+ * - Ação real de Login Google ou Logout (FirebaseAuth.signOut + CredentialManager.clearCredentialState)
  */
 @Composable
 fun SettingsScreen(
     uiState: Phase2UiState,
+    authState: AndroidAuthSessionState = AndroidAuthSessionState.Unauthenticated,
+    isFirebaseConfigured: Boolean = false,
+    signingCertInfo: AppSigningCertificateInfo? = null,
     onToggleDarkTheme: (Boolean) -> Unit,
+    onSignInWithGoogle: () -> Unit = {},
     onRequestLogoutConfirmation: () -> Unit,
-    onConfirmPreparedLogout: () -> Unit,
+    onConfirmSignOut: () -> Unit,
     onDismissLogoutConfirmation: () -> Unit
 ) {
+    val clipboardManager = LocalClipboardManager.current
+    var copiedFeedback by remember { mutableStateOf<String?>(null) }
+
+    val profileBadgeLabel = when (authState) {
+        is AndroidAuthSessionState.Authenticated -> "CONTA GOOGLE ATIVA"
+        is AndroidAuthSessionState.Authenticating -> "AUTENTICANDO..."
+        is AndroidAuthSessionState.Error -> "ERRO DE AUTENTICAÇÃO"
+        is AndroidAuthSessionState.Unauthenticated -> {
+            if (isFirebaseConfigured) "DESCONECTADO" else "GOOGLE-SERVICES PENDENTE"
+        }
+    }
+
+    val profileSubtitle = when (authState) {
+        is AndroidAuthSessionState.Authenticated -> "Sessão autenticada via Firebase Auth + Google Credential Manager"
+        is AndroidAuthSessionState.Authenticating -> "Aguardando confirmação da Conta Google no dispositivo"
+        is AndroidAuthSessionState.Error -> "Falha ao autenticar via Google Credential Manager"
+        is AndroidAuthSessionState.Unauthenticated -> "Autenticação nativa Google Credential Manager / Firebase Auth"
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -41,16 +71,178 @@ fun SettingsScreen(
     ) {
         SectionHeader(
             title = "Configurações do Aplicativo",
-            subtitle = "Preferências visuais, parâmetros padrão, privacidade e informações da versão"
+            subtitle = "Conta Google/Firebase, diagnóstico SHA-1/SHA-256, tema e parâmetros padrão"
         )
 
-        // 1. Perfil
+        // 1. Perfil do Usuário (Fluxo real FirebaseAuth + Diagnóstico SHA-1 / SHA-256)
         DashboardCard(
             title = "Perfil do Usuário",
-            subtitle = "Autenticação nativa Google Credential Manager preparada (Fase 1.2)",
-            badgeLabel = "MODO LOCAL FASE 2"
+            subtitle = profileSubtitle,
+            badgeLabel = profileBadgeLabel
         ) {
-            Text("Identificação: Sessão local analítica (Homologação de dispositivo pendente de SHA-1/SHA-256).")
+            when (authState) {
+                is AndroidAuthSessionState.Authenticated -> {
+                    if (!authState.displayName.isNullOrBlank()) {
+                        Text(
+                            text = "Nome: ${authState.displayName}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Text(
+                        text = "E-mail: ${authState.email ?: "Não informado"}",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        text = "UID: ${authState.uid}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "E-mail verificado: ${if (authState.isEmailVerified) "Sim" else "Não"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                is AndroidAuthSessionState.Authenticating -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                        Text(
+                            text = "Conectando com sua Conta Google via Credential Manager...",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                }
+                is AndroidAuthSessionState.Error -> {
+                    Text(
+                        text = authState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Button(
+                        onClick = onSignInWithGoogle,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 48.dp)
+                    ) {
+                        Text("Entrar com Conta Google", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                is AndroidAuthSessionState.Unauthenticated -> {
+                    Text(
+                        text = if (isFirebaseConfigured) {
+                            "Nenhuma conta Google conectada no momento. Entre para sincronizar sua sessão autenticada com o Firebase."
+                        } else {
+                            "Firebase SDK aguardando google-services.json no build do APK (Secret ANDROID_GOOGLE_SERVICES_JSON_BASE64 no GitHub Actions)."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Button(
+                        onClick = onSignInWithGoogle,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 48.dp)
+                    ) {
+                        Text("Entrar com Conta Google", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+            // Diagnóstico de Assinatura SHA-1 / SHA-256 em tempo de execução
+            Text(
+                text = "Diagnóstico de Assinatura do APK (Firebase Console)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold
+            )
+            if (signingCertInfo != null) {
+                Text(
+                    text = "Pacote: ${signingCertInfo.packageName}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "SHA-1:",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = signingCertInfo.sha1,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+                Text(
+                    text = "SHA-256:",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = signingCertInfo.sha256,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace
+                )
+                if (!signingCertInfo.errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = signingCertInfo.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString(signingCertInfo.sha1))
+                            copiedFeedback = "SHA-1 copiado para a área de transferência."
+                        },
+                        enabled = signingCertInfo.errorMessage == null,
+                        modifier = Modifier
+                            .weight(1f)
+                            .sizeIn(minHeight = 44.dp)
+                    ) {
+                        Text("Copiar SHA-1")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString(signingCertInfo.sha256))
+                            copiedFeedback = "SHA-256 copiado para a área de transferência."
+                        },
+                        enabled = signingCertInfo.errorMessage == null,
+                        modifier = Modifier
+                            .weight(1f)
+                            .sizeIn(minHeight = 44.dp)
+                    ) {
+                        Text("Copiar SHA-256")
+                    }
+                }
+                if (copiedFeedback != null) {
+                    Text(
+                        text = copiedFeedback.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Text(
+                    text = "Caso ocorra ApiException: 10 (DEVELOPER_ERROR), registre estes hashes no app Android do projeto ${BuildConfig.FIREBASE_PROJECT_ID} no Firebase Console.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Text(
+                    text = "Diagnóstico de assinatura disponível somente em execução no dispositivo Android.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
 
         // 2. Preferências Visuais e Tema Claro/Escuro
@@ -64,7 +256,7 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (uiState.isDarkTheme) "Tema Escuro Ativo (Principal)" else "Tema Claro Ativo (Preparado)"
+                    text = if (uiState.isDarkTheme) "Tema Escuro Ativo (Principal)" else "Tema Claro Ativo"
                 )
                 Switch(
                     checked = uiState.isDarkTheme,
@@ -89,35 +281,55 @@ fun SettingsScreen(
         ) {
             Text("• Nenhum segredo, token ou chave privada está embutido no código-fonte ou APK.")
             Text("• Isolamento de dados por UID e verificação de e-mail configurados em firestore.rules.")
-            Text("• App Check Play Integrity preparado (debugImplementation isolado).")
+            Text("• Backend oficial: ${BuildConfig.BACKEND_BASE_URL}")
         }
 
         // 5. Sobre o Aplicativo e Versão
         DashboardCard(
             title = "Sobre o Aplicativo",
-            badgeLabel = "v1.2.0-fase2"
+            badgeLabel = "v${BuildConfig.VERSION_NAME}"
         ) {
             Text("Aplicativo: MEGA SENA INTELIGENTE AI")
-            Text("Versão: 1.2.0-fase2 (Fase 2/10 — Interface Android Nativa)")
+            Text("Versão: ${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})")
+            Text("Projeto Firebase: ${BuildConfig.FIREBASE_PROJECT_ID}")
             Text("Finalidade: Análise estatística descritiva, organização orçamentária e simulação de estratégias, sem vínculo com casas lotéricas.")
         }
 
-        // 6. Opção de Sair da Conta (Preparada para integração posterior)
-        OutlinedButton(
-            onClick = onRequestLogoutConfirmation,
-            modifier = Modifier
-                .fillMaxWidth()
-                .sizeIn(minHeight = 48.dp)
-        ) {
-            Text("Sair da conta (Preparado para integração)")
+        // 6. Ação Real de Conta (Sair da Conta quando autenticado / Entrar com Conta Google quando desconectado)
+        if (authState is AndroidAuthSessionState.Authenticated) {
+            OutlinedButton(
+                onClick = onRequestLogoutConfirmation,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .sizeIn(minHeight = 48.dp)
+            ) {
+                Text("Sair da conta")
+            }
+        } else {
+            Button(
+                onClick = onSignInWithGoogle,
+                enabled = authState !is AndroidAuthSessionState.Authenticating,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .sizeIn(minHeight = 48.dp)
+            ) {
+                Text(
+                    text = if (authState is AndroidAuthSessionState.Authenticating) {
+                        "Autenticando com Google..."
+                    } else {
+                        "Entrar com Conta Google"
+                    },
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
 
         ConfirmationDialog(
-            isOpen = uiState.isLogoutDialogVisible,
+            isOpen = uiState.isLogoutDialogVisible && authState is AndroidAuthSessionState.Authenticated,
             title = "Sair da conta",
-            message = "Esta ação está preparada na interface da Fase 2. Na integração completa com o Credential Manager homologado, encerrará a sessão Firebase e limpará as credenciais locais.",
-            confirmLabel = "Confirmar ação preparada",
-            onConfirm = onConfirmPreparedLogout,
+            message = "Deseja encerrar sua sessão no Firebase Auth e limpar o estado de credenciais do Google Credential Manager neste dispositivo?",
+            confirmLabel = "Sair da conta",
+            onConfirm = onConfirmSignOut,
             onDismiss = onDismissLogoutConfirmation
         )
     }

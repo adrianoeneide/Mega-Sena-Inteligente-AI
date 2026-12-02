@@ -4,13 +4,15 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import br.com.megasenainteligente.ai.firebase.AndroidAuthManager
+import br.com.megasenainteligente.ai.firebase.AppSignatureInspector
 import br.com.megasenainteligente.ai.firebase.FirebaseBootstrap
 import br.com.megasenainteligente.ai.presentation.MegaSenaComposeApp
 
 /**
- * Single-Activity Architecture — MEGA SENA INTELIGENTE AI (Fase 2/10)
+ * Single-Activity Architecture — MEGA SENA INTELIGENTE AI
  *
- * Inicializa o Firebase App Check e delega a interface para o MegaSenaComposeApp (que gerencia o tema escuro/claro e o NavHost).
+ * Inicializa o Firebase App Check, resolve o OAuth Web Client ID, lê a assinatura SHA-1/SHA-256 do APK
+ * e conecta o AndroidAuthManager real à interface Jetpack Compose.
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -21,14 +23,22 @@ class MainActivity : ComponentActivity() {
             isDebugBuild = BuildConfig.DEBUG
         )
 
-        val authManager = AndroidAuthManager(
-            serverWebClientId = BuildConfig.GOOGLE_WEB_CLIENT_ID
+        val resolvedWebClientId = AndroidAuthManager.resolveWebClientId(
+            context = applicationContext,
+            fallbackClientId = BuildConfig.GOOGLE_WEB_CLIENT_ID
         )
+
+        val authManager = AndroidAuthManager(
+            serverWebClientId = resolvedWebClientId
+        )
+
+        val signingCertInfo = AppSignatureInspector.inspect(applicationContext)
 
         setContent {
             MegaSenaComposeApp(
                 authManager = authManager,
-                activityContext = this@MainActivity
+                activityContext = this@MainActivity,
+                signingCertInfo = signingCertInfo
             )
         }
     }

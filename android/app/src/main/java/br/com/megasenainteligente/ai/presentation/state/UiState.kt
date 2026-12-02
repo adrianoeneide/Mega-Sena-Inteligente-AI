@@ -108,6 +108,8 @@ data class Phase2UiState(
     val latestValidatedContest: Contest? = null,
     val totalValidatedContestsCount: Int = 0,
     val lastOfficialSyncTimestamp: String? = null,
+    val syncStatusMessage: String? = null,
+    val syncSourceLabel: String? = null,
     val paginatedHistoryContests: List<Contest> = emptyList(),
     val historyCurrentPage: Int = 1,
     val historyPageSize: Int = 20,

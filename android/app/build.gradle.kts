@@ -18,8 +18,8 @@ android {
         applicationId = "br.com.megasenainteligente.ai"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0-fase1.2"
+        versionCode = 4
+        versionName = "1.3.0-auth"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // URL pública de produção do backend para chamadas /api/* e troca de sessão Firebase
@@ -80,6 +80,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.10.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.navigation:navigation-compose:2.8.7")
     implementation("androidx.compose.ui:ui")
