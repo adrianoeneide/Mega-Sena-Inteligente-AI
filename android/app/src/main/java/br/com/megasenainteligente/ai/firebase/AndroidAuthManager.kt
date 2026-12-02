@@ -8,11 +8,9 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialException
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
-import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,7 +57,11 @@ sealed interface AndroidAuthSessionState {
 }
 
 class AndroidAuthManager(
-    private val firebaseAuth: FirebaseAuth? = runCatching { Firebase.auth }.getOrNull(),
+    private val firebaseAuth: FirebaseAuth? = try {
+        FirebaseAuth.getInstance()
+    } catch (_: Throwable) {
+        null
+    },
     private val serverWebClientId: String
 ) {
     private val _sessionState = MutableStateFlow<AndroidAuthSessionState>(
@@ -80,7 +82,7 @@ class AndroidAuthManager(
             awaitClose { }
             return@callbackFlow
         }
-        val listener = FirebaseAuth.AuthStateListener { auth ->
+        val listener = FirebaseAuth.AuthStateListener { auth: FirebaseAuth ->
             val updatedState = evaluateCurrentUser(auth.currentUser)
             _sessionState.value = updatedState
             trySend(updatedState)
