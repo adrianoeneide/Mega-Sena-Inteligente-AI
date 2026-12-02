@@ -12,6 +12,8 @@ import kotlin.math.min
  * validadores financeiros em centavos inteiros, validadores de composição, avaliador de
  * interseção I(A, B) = |A ∩ B|, detector de duplicidades por chave canônica e gerador determinístico.
  */
+private fun imul(a: Int, b: Int): Int = a * b
+
 object CombinatorialEnginePhase5 {
     const val ENGINE_VERSION: String = "5.0.0"
     const val TOTAL_COMBINATIONS_C60_6: Long = 50_063_860L
@@ -197,19 +199,19 @@ object CombinatorialEnginePhase5 {
         init {
             var h = 1779033703 xor seedText.length
             for (ch in seedText) {
-                h = Math.imul(h xor ch.code, -862048943)
+                h = imul(h xor ch.code, -862048943)
                 h = (h shl 13) or (h ushr 19)
             }
-            h = Math.imul(h xor (h ushr 16), -2048144789)
-            h = Math.imul(h xor (h ushr 13), -1028477387)
+            h = imul(h xor (h ushr 16), -2048144789)
+            h = imul(h xor (h ushr 13), -1028477387)
             state = h xor (h ushr 16)
         }
 
         fun nextDouble(): Double {
             state += 0x6D2B79F5
             var t = state
-            t = Math.imul(t xor (t ushr 15), t or 1)
-            t = t xor (t + Math.imul(t xor (t ushr 7), t or 61))
+            t = imul(t xor (t ushr 15), t or 1)
+            t = t xor (t + imul(t xor (t ushr 7), t or 61))
             val unsignedVal = (t xor (t ushr 14)).toLong() and 0xFFFFFFFFL
             return unsignedVal.toDouble() / 4294967296.0
         }
