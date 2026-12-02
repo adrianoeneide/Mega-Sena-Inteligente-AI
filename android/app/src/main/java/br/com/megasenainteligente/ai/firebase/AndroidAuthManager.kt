@@ -117,10 +117,11 @@ class AndroidAuthManager(
         val credentialManager = CredentialManager.create(activityContext)
 
         return try {
+            val effectiveWebClientId = resolveWebClientId(activityContext, serverWebClientId)
             val nonce = generateCryptographicNonce()
             val googleIdOption = GetGoogleIdOption.Builder()
                 .setFilterByAuthorizedAccounts(false)
-                .setServerClientId(serverWebClientId)
+                .setServerClientId(effectiveWebClientId)
                 .setAutoSelectEnabled(false)
                 .setNonce(nonce)
                 .build()

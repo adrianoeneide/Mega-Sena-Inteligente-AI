@@ -7,17 +7,21 @@ import br.com.megasenainteligente.ai.firebase.AndroidAuthManager
 import br.com.megasenainteligente.ai.firebase.AppSignatureInspector
 import br.com.megasenainteligente.ai.firebase.FirebaseBootstrap
 import br.com.megasenainteligente.ai.presentation.MegaSenaComposeApp
+import com.google.firebase.FirebaseApp
 
 /**
  * Single-Activity Architecture — MEGA SENA INTELIGENTE AI
  *
- * Inicializa o Firebase App Check, resolve o OAuth Web Client ID, lê a assinatura SHA-1/SHA-256 do APK
+ * Inicializa o FirebaseApp e o Firebase App Check, resolve o OAuth Web Client ID, lê a assinatura SHA-1/SHA-256 do APK
  * e conecta o AndroidAuthManager real à interface Jetpack Compose.
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        if (FirebaseApp.getApps(this).isEmpty()) {
+            FirebaseApp.initializeApp(this)
+        }
         FirebaseBootstrap.initialize(
             context = applicationContext,
             isDebugBuild = BuildConfig.DEBUG

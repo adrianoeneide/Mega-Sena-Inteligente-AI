@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
+        android:name=".MainApplication"
         android:allowBackup="false"
         android:usesCleartextTraffic="false"
         android:label="MEGA SENA INTELIGENTE AI"
